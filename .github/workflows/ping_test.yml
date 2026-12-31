@@ -1,0 +1,11 @@
+name: Ping Test (Public Runner)
+on:
+  repository_dispatch:
+    types: [ping_test]
+
+jobs:
+  echo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Dispatch Payload
+        run: echo "Received run_id=${{ github.event.client_payload.run_id }} on public runner!"
