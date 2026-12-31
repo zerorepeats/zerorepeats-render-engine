@@ -1,0 +1,52 @@
+name: ZeroRepeats Render Short
+
+on:
+  repository_dispatch:
+    types: [render_job]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "D1 Job ID to fetch and render"
+        required: true
+
+jobs:
+  render_short:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout render engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation
+
+      - name: Install Python dependencies & Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Render 1080x1920 Short & deliver preview
+        env:
+          JOB_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          JOB_ID_INPUT: ${{ github.event.inputs.job_id }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python render/render_short.py
+
+      - name: Upload rendered MP4 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-short-${{ github.run_id }}
+          path: dist/*.mp4
+          retention-days: 14
