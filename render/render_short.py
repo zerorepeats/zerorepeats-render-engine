@@ -32,26 +32,50 @@ EDGE_VOICE_MAP = {
 ELEVENLABS_PREFERRED_NAMES = ["liam", "will", "eric", "chris", "brian", "adam", "george", "josh"]
 
 # Fallback pronunciation fixes when re-rendering older scripts without tts_narration
-PRONUNCIATION_RULES: list[tuple[str, Any]] = [
-    (r"\bCNAME\b", "C-name"),
-    (r"\bUUIDs?\b", lambda m: "U-U-I-Ds" if m.group(0).endswith("s") else "U-U-I-D"),
-    (r"\bOAuth\b", "oh-auth"),
-    (r"\bNginx\b", "Engine-X"),
-    (r"\bSaaS\b", "sass"),
-    (r"\bCLI\b", "C-L-I"),
-    (r"\bAPIs?\b", lambda m: "A-P-Is" if m.group(0).endswith("s") else "A-P-I"),
-    (r"\bJSON\b", "J-son"),
-    (r"\bSQL\b", "sequel"),
-    (r"\bVPS\b", "V-P-S"),
-    (r"\bHTTPS\b", "H-T-T-P-S"),
-    (r"\bmitmproxy\b", "mit-em-proxy"),
+# (pattern, replacement, regex_flags)
+PRONUNCIATION_RULES: list[tuple[str, Any, int]] = [
+    (r"\bdev\.to\b", "dev dot T-O", re.IGNORECASE),
+    (r"(?<=[A-Za-z0-9])\.io\b", " dot I-O", re.IGNORECASE),
+    (r"(?<=[A-Za-z0-9])\.ai\b", " dot A-I", re.IGNORECASE),
+    (r"(?<=[A-Za-z0-9])\.dev\b", " dot dev", re.IGNORECASE),
+    (r"(?<=[A-Za-z0-9])\.sh\b", " dot S-H", re.IGNORECASE),
+    (r"\bCNAME\b", "C-name", 0),
+    (r"\bUUIDs?\b", lambda m: "U-U-I-Ds" if m.group(0).endswith("s") else "U-U-I-D", 0),
+    (r"\bOAuth\b", "oh-auth", re.IGNORECASE),
+    (r"\bnginx\b", "Engine-X", re.IGNORECASE),
+    (r"\bSaaS\b", "sass", 0),
+    (r"\bPaaS\b", "pass", 0),
+    (r"\bCLI\b", "C-L-I", 0),
+    (r"\bAPIs?\b", lambda m: "A-P-Is" if m.group(0).endswith("s") else "A-P-I", 0),
+    (r"\bJSON\b", "J-son", 0),
+    (r"\bYAML\b", "yammel", 0),
+    (r"\bSQLite\b", "sequel-lite", re.IGNORECASE),
+    (r"\bSQL\b", "sequel", 0),
+    (r"\bGraphQL\b", "graph-Q-L", re.IGNORECASE),
+    (r"\bJWT\b", "J-W-T", 0),
+    (r"\bVPS\b", "V-P-S", 0),
+    (r"\bLLMs?\b", lambda m: "L-L-Ms" if m.group(0).endswith("s") else "L-L-M", 0),
+    (r"\bGPUs?\b", lambda m: "G-P-Us" if m.group(0).endswith("s") else "G-P-U", 0),
+    (r"\bCPUs?\b", lambda m: "C-P-Us" if m.group(0).endswith("s") else "C-P-U", 0),
+    (r"\bHTTPS\b", "H-T-T-P-S", 0),
+    (r"\bHTTP\b", "H-T-T-P", 0),
+    (r"\bDNS\b", "D-N-S", 0),
+    (r"\bSSH\b", "S-S-H", 0),
+    (r"\bSDKs?\b", lambda m: "S-D-Ks" if m.group(0).endswith("s") else "S-D-K", 0),
+    (r"\bMCP\b", "M-C-P", 0),
+    (r"\bnpm\b", "N-P-M", 0),
+    (r"\bPyPI\b", "pie-P-I", re.IGNORECASE),
+    (r"\bmitmproxy\b", "mit-em-proxy", re.IGNORECASE),
+    (r"\bkubectl\b", "kube-control", re.IGNORECASE),
+    (r"\bMiB\b", "megabytes", 0),
+    (r"\bGiB\b", "gigabytes", 0),
 ]
 
 
 def normalize_for_tts(text: str) -> str:
     out = text
-    for pattern, repl in PRONUNCIATION_RULES:
-        out = re.sub(pattern, repl, out)
+    for pattern, repl, flags in PRONUNCIATION_RULES:
+        out = re.sub(pattern, repl, out, flags=flags)
     return out
 
 
@@ -566,18 +590,18 @@ HTML_TEMPLATE = r"""<!doctype html>
   #artLayer {
     position: absolute; inset: 0; z-index: 1; overflow: hidden; display: none;
   }
-  #artImg {
+#artImg {
     width: 112%; height: 112%; object-fit: cover;
     position: absolute; top: -6%; left: -6%;
-    filter: contrast(1.08) saturate(1.12) brightness(0.76);
+    filter: contrast(1.08) saturate(1.14) brightness(0.86);
   }
   .art-vignette {
     position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(5,8,17,0.78) 0%, rgba(5,8,17,0.22) 38%, rgba(5,8,17,0.88) 82%, rgba(5,8,17,0.96) 100%);
+    background: linear-gradient(180deg, rgba(5,8,17,0.68) 0%, rgba(5,8,17,0.12) 40%, rgba(5,8,17,0.82) 84%, rgba(5,8,17,0.94) 100%);
   }
   #brollScrim {
     position: absolute; inset: 0; z-index: 1; display: none;
-    background: linear-gradient(180deg, rgba(5,8,17,0.68) 0%, rgba(5,8,17,0.18) 42%, rgba(5,8,17,0.82) 84%, rgba(5,8,17,0.94) 100%);
+    background: linear-gradient(180deg, rgba(5,8,17,0.52) 0%, rgba(5,8,17,0.08) 42%, rgba(5,8,17,0.74) 84%, rgba(5,8,17,0.92) 100%);
   }
   #flashOverlay {
     position: absolute; inset: 0; z-index: 30; pointer-events: none;
@@ -1478,14 +1502,22 @@ def render_pipeline() -> int:
                 ff_log = WORK_DIR / f"ffmpeg_{idx:02d}.log"
 
                 if broll_mp4:
+                    broll_dur = probe_duration(broll_mp4)
+                    if broll_dur >= clip_dur + 2.0:
+                        broll_in = ["-ss", "1.5", "-i", str(broll_mp4)]
+                    elif broll_dur >= clip_dur + 0.8:
+                        broll_in = ["-ss", "0.6", "-i", str(broll_mp4)]
+                    else:
+                        broll_in = ["-stream_loop", "-1", "-i", str(broll_mp4)]
+
                     ff_cmd = [
                         "ffmpeg", "-y", "-loglevel", "error",
-                        "-stream_loop", "-1", "-i", str(broll_mp4),
+                        *broll_in,
                         "-f", "image2pipe", "-vcodec", "png", "-framerate", str(FPS), "-i", "pipe:0",
                         "-i", str(meta["audio_path"]),
                         "-filter_complex",
                         f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                        f"eq=brightness=-0.16:contrast=1.14:saturation=0.84,fps={FPS},format=rgba[bg];"
+                        f"eq=brightness=-0.03:contrast=1.12:saturation=0.95,fps={FPS},format=rgba[bg];"
                         f"[bg][1:v]overlay=0:0:shortest=1,format=yuv420p[vout]",
                         "-map", "[vout]", "-map", "2:a",
                         "-af", f"apad=pad_dur={pad_sec}",
