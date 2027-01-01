@@ -44,13 +44,42 @@ jobs:
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
+          DEFER_SUCCESS_CALLBACK: "true"
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python render/render_short.py
 
       - name: Upload rendered MP4 artifact
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: rendered-short-${{ github.run_id }}
           path: dist/*.mp4
           retention-days: 14
+
+      - name: Trigger 100% hands-free auto-publish via Worker
+        if: success()
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -c '
+          import json, os, requests
+          meta = json.load(open("dist/render_meta.json"))
+          res = requests.post(
+              os.environ["WORKER_URL"].rstrip("/") + "/webhooks/render-complete",
+              headers={"Authorization": "Bearer " + os.environ["INTERNAL_API_SECRET"].strip(), "Content-Type": "application/json"},
+              json={
+                  "job_id": meta["job_id"],
+                  "status": "rendered",
+                  "run_id": str(os.environ["RUN_ID"]),
+                  "artifact_name": "rendered-short-" + str(os.environ["RUN_ID"]),
+                  "artifact_url": os.environ["RUN_URL"],
+                  "auto_publish": True,
+              },
+              timeout=25,
+          )
+          print("Callback HTTP", res.status_code, res.text)
+          res.raise_for_status()
+          '

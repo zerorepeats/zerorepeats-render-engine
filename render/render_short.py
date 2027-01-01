@@ -1612,7 +1612,11 @@ def render_pipeline() -> int:
         print(f"[render] Exported {final_mp4} ({size_mb:.2f} MB, {cursor_sec:.1f}s)")
 
         send_telegram_video(final_mp4, script, run_url or "", voice_engine)
-        notify_worker(job_id, status="review", artifact_url=run_url)
+        (DIST_DIR / "render_meta.json").write_text(
+            json.dumps({"job_id": job_id, "slug": slug}), encoding="utf-8"
+        )
+        if os.getenv("DEFER_SUCCESS_CALLBACK", "").lower() != "true":
+            notify_worker(job_id, status="review", artifact_url=run_url)
         return 0
 
     except Exception as exc:
