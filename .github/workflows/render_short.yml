@@ -32,7 +32,7 @@ jobs:
           playwright install chromium
           playwright install-deps chromium
 
-      - name: Render 1080x1920 Short & deliver preview
+      - name: Render v4 1080x1920 Short & deliver preview
         env:
           JOB_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
           JOB_ID_INPUT: ${{ github.event.inputs.job_id }}
@@ -40,6 +40,10 @@ jobs:
           INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python render/render_short.py
 

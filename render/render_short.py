@@ -15,7 +15,7 @@ from typing import Any
 
 import edge_tts
 import requests
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Browser, sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK_DIR = ROOT / "work"
@@ -23,17 +23,36 @@ DIST_DIR = ROOT / "dist"
 
 FPS = 24
 
-VOICE_MAP = {
-    "sharp_analyst": "en-US-AndrewNeural",
-    "energetic_engineer": "en-US-GuyNeural",
-    "calm_architect": "en-US-BrianNeural",
+EDGE_VOICE_MAP = {
+    "sharp_analyst": "en-US-AndrewMultilingualNeural",
+    "energetic_engineer": "en-US-AndrewMultilingualNeural",
+    "calm_architect": "en-US-BrianMultilingualNeural",
 }
 
-PACE_CONFIG = {
-    "fast": {"rate": "+14%", "pad": 0.14},
-    "punchy": {"rate": "+10%", "pad": 0.18},
-    "analytical": {"rate": "+4%", "pad": 0.24},
-}
+ELEVENLABS_PREFERRED_NAMES = ["liam", "will", "eric", "chris", "brian", "adam", "george", "josh"]
+
+# Fallback pronunciation fixes when re-rendering older scripts without tts_narration
+PRONUNCIATION_RULES: list[tuple[str, Any]] = [
+    (r"\bCNAME\b", "C-name"),
+    (r"\bUUIDs?\b", lambda m: "U-U-I-Ds" if m.group(0).endswith("s") else "U-U-I-D"),
+    (r"\bOAuth\b", "oh-auth"),
+    (r"\bNginx\b", "Engine-X"),
+    (r"\bSaaS\b", "sass"),
+    (r"\bCLI\b", "C-L-I"),
+    (r"\bAPIs?\b", lambda m: "A-P-Is" if m.group(0).endswith("s") else "A-P-I"),
+    (r"\bJSON\b", "J-son"),
+    (r"\bSQL\b", "sequel"),
+    (r"\bVPS\b", "V-P-S"),
+    (r"\bHTTPS\b", "H-T-T-P-S"),
+    (r"\bmitmproxy\b", "mit-em-proxy"),
+]
+
+
+def normalize_for_tts(text: str) -> str:
+    out = text
+    for pattern, repl in PRONUNCIATION_RULES:
+        out = re.sub(pattern, repl, out)
+    return out
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None) -> str:
@@ -48,7 +67,7 @@ def probe_duration(audio_path: Path) -> float:
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path),
     ])
-    return max(0.8, float(out))
+    return max(0.7, float(out))
 
 
 def sanitize_hex(value: str | None) -> str:
@@ -115,7 +134,93 @@ def load_job() -> tuple[str, str, dict[str, Any]]:
     return job_id, slug, script
 
 
-async def synthesize_scene(text: str, out_mp3: Path, voice: str, rate: str) -> list[dict[str, Any]]:
+# ---------------- Voice Layer (ElevenLabs Primary -> Edge-TTS Fallback) ----------------
+
+def resolve_elevenlabs_voice_id(api_key: str) -> str | None:
+    override = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
+    if override:
+        return override
+    try:
+        res = requests.get(
+            "https://api.elevenlabs.io/v1/voices",
+            headers={"xi-api-key": api_key},
+            timeout=15,
+        )
+        if not res.ok:
+            print(f"[tts] ElevenLabs voices lookup returned HTTP {res.status_code}")
+            return None
+        voices = res.json().get("voices") or []
+        by_name = {(v.get("name") or "").strip().lower(): v.get("voice_id") for v in voices if v.get("voice_id")}
+        for pref in ELEVENLABS_PREFERRED_NAMES:
+            for name, vid in by_name.items():
+                if name == pref or name.startswith(pref + " "):
+                    print(f"[tts] Selected ElevenLabs voice '{name}' ({vid})")
+                    return vid
+        if voices and voices[0].get("voice_id"):
+            print(f"[tts] Selected ElevenLabs fallback voice '{voices[0].get('name')}'")
+            return voices[0]["voice_id"]
+    except Exception as exc:
+        print(f"[tts] ElevenLabs voice lookup warning: {exc}")
+    return None
+
+
+def chars_to_word_timings(alignment: dict[str, Any]) -> list[dict[str, Any]]:
+    chars = alignment.get("characters") or []
+    starts = alignment.get("character_start_times_seconds") or []
+    ends = alignment.get("character_end_times_seconds") or []
+    n = min(len(chars), len(starts), len(ends))
+    words: list[dict[str, Any]] = []
+    buf: list[str] = []
+    w_start: float | None = None
+    w_end = 0.0
+
+    for i in range(n):
+        ch = chars[i]
+        if ch.isspace():
+            if buf and w_start is not None:
+                words.append({"text": "".join(buf), "start": w_start, "end": max(w_start + 0.06, w_end)})
+                buf = []
+                w_start = None
+        else:
+            if w_start is None:
+                w_start = float(starts[i])
+            w_end = float(ends[i])
+            buf.append(ch)
+    if buf and w_start is not None:
+        words.append({"text": "".join(buf), "start": w_start, "end": max(w_start + 0.06, w_end)})
+    return words
+
+
+def synthesize_elevenlabs(text: str, out_mp3: Path, api_key: str, voice_id: str) -> list[dict[str, Any]]:
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps"
+    payload = {
+        "text": text,
+        "model_id": "eleven_flash_v2_5",
+        "voice_settings": {
+            "stability": 0.42,
+            "similarity_boost": 0.78,
+            "style": 0.25,
+            "use_speaker_boost": True,
+        },
+    }
+    res = requests.post(
+        url,
+        headers={"xi-api-key": api_key, "Content-Type": "application/json"},
+        json=payload,
+        timeout=35,
+    )
+    if not res.ok:
+        raise RuntimeError(f"HTTP {res.status_code}: {res.text[:220]}")
+    data = res.json()
+    audio_b64 = data.get("audio_base64")
+    if not audio_b64:
+        raise RuntimeError("ElevenLabs response missing audio_base64")
+    out_mp3.write_bytes(base64.b64decode(audio_b64))
+    align = data.get("alignment") or data.get("normalized_alignment") or {}
+    return chars_to_word_timings(align)
+
+
+async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> list[dict[str, Any]]:
     try:
         comm = edge_tts.Communicate(text, voice=voice, rate=rate, boundary="WordBoundary")
     except TypeError:
@@ -130,17 +235,144 @@ async def synthesize_scene(text: str, out_mp3: Path, voice: str, rate: str) -> l
             elif ctype == "WordBoundary":
                 start = chunk["offset"] / 10_000_000.0
                 dur = chunk["duration"] / 10_000_000.0
-                words.append({"text": chunk["text"], "start": start, "end": start + max(0.08, dur)})
+                words.append({"text": chunk["text"], "start": start, "end": start + max(0.07, dur)})
     return words
 
 
-def fallback_word_timings(text: str, duration: float) -> list[dict[str, Any]]:
-    tokens = [t for t in text.split() if t.strip()]
-    if not tokens:
+def map_timings_to_display_words(display_text: str, tts_words: list[dict[str, Any]], raw_dur: float) -> list[dict[str, Any]]:
+    """Keeps accurate technical spelling (e.g. CNAME) in captions while preserving spoken timestamps."""
+    orig_tokens = [t for t in display_text.split() if t.strip()]
+    if not orig_tokens:
         return []
-    step = duration / len(tokens)
-    return [{"text": tok, "start": i * step, "end": (i + 1) * step} for i, tok in enumerate(tokens)]
+    if tts_words and len(tts_words) == len(orig_tokens):
+        return [
+            {"text": orig_tokens[i], "start": tts_words[i]["start"], "end": tts_words[i]["end"]}
+            for i in range(len(orig_tokens))
+        ]
+    span_start = tts_words[0]["start"] if tts_words else 0.0
+    span_end = tts_words[-1]["end"] if tts_words else raw_dur
+    span = max(0.4, span_end - span_start)
+    weights = [max(2, len(re.sub(r"[^A-Za-z0-9]", "", tok))) for tok in orig_tokens]
+    total_w = float(sum(weights))
+    cursor = span_start
+    mapped: list[dict[str, Any]] = []
+    for tok, w in zip(orig_tokens, weights):
+        dur = span * (w / total_w)
+        mapped.append({"text": tok, "start": cursor, "end": cursor + dur})
+        cursor += dur
+    return mapped
 
+
+# ---------------- Real Media Layer (Pixabay B-Roll, Cloudflare FLUX Art, Live Receipts) ----------------
+
+def fetch_pixabay_broll(query: str, out_mp4: Path, scene_idx: int) -> Path | None:
+    api_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    if not api_key:
+        return None
+    queries = [query.strip(), "dark technology coding", "abstract cyber neon"]
+    for q in [x for x in queries if x]:
+        try:
+            res = requests.get(
+                "https://pixabay.com/api/videos/",
+                params={"key": api_key, "q": q[:90], "per_page": 8, "safesearch": "true"},
+                timeout=20,
+            )
+            if not res.ok:
+                print(f"[media] Pixabay HTTP {res.status_code} for '{q}'")
+                continue
+            hits = res.json().get("hits") or []
+            if not hits:
+                continue
+            hit = hits[scene_idx % len(hits)]
+            vids = hit.get("videos") or {}
+            vid_url = (
+                (vids.get("medium") or {}).get("url")
+                or (vids.get("small") or {}).get("url")
+                or (vids.get("large") or {}).get("url")
+            )
+            if not vid_url:
+                continue
+            dl = requests.get(vid_url, timeout=40)
+            if dl.ok and len(dl.content) > 40_000:
+                out_mp4.write_bytes(dl.content)
+                print(f"[media] Pixabay B-roll downloaded for '{q}' ({len(dl.content)//1024} KB)")
+                return out_mp4
+        except Exception as exc:
+            print(f"[media] Pixabay warning for '{q}': {exc}")
+    return None
+
+
+def fetch_cloudflare_flux_art(prompt: str, out_jpg: Path) -> str | None:
+    account_id = os.getenv("CF_ACCOUNT_ID", "").strip()
+    token = os.getenv("CF_AI_TOKEN", "").strip()
+    if not (account_id and token):
+        return None
+    styled_prompt = (
+        f"{prompt.strip()}, moody dark cyber-editorial illustration, dramatic neon rim lighting, "
+        f"ultra crisp minimalist composition, vertical poster framing, no text, no letters, no watermark"
+    )
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    try:
+        res = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"prompt": styled_prompt, "steps": 4},
+            timeout=45,
+        )
+        if not res.ok:
+            print(f"[media] Cloudflare FLUX HTTP {res.status_code}: {res.text[:200]}")
+            return None
+        ctype = (res.headers.get("content-type") or "").lower()
+        img_bytes: bytes | None = None
+        if "application/json" in ctype:
+            b64 = ((res.json().get("result") or {}).get("image")) or ""
+            if b64:
+                img_bytes = base64.b64decode(b64)
+        elif "image/" in ctype:
+            img_bytes = res.content
+
+        if img_bytes and len(img_bytes) > 8_000:
+            out_jpg.write_bytes(img_bytes)
+            print(f"[media] FLUX editorial art generated ({len(img_bytes)//1024} KB)")
+            return "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("ascii")
+    except Exception as exc:
+        print(f"[media] Cloudflare FLUX warning: {exc}")
+    return None
+
+
+def capture_source_receipt(browser: Browser, url: str) -> str | None:
+    if not url or not url.startswith("http"):
+        return None
+    page = None
+    try:
+        page = browser.new_page(
+            viewport={"width": 1100, "height": 820},
+            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        )
+        page.goto(url, wait_until="domcontentloaded", timeout=12000)
+        page.wait_for_timeout(800)
+        # Hide common sticky cookie/modal overlays so the article headline & content show cleanly
+        page.evaluate(
+            """() => {
+              document.querySelectorAll('[id*="cookie" i],[class*="cookie" i],[class*="consent" i],[class*="modal" i]')
+                .forEach(el => { if (getComputedStyle(el).position === 'fixed') el.style.display = 'none'; });
+            }"""
+        )
+        jpg = page.screenshot(type="jpeg", quality=78)
+        print(f"[media] Captured live source receipt ({url[:60]}...)")
+        return "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")
+    except Exception as exc:
+        print(f"[media] Receipt capture fallback for {url[:50]}: {exc}")
+        return None
+    finally:
+        if page:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
+# ---------------- Audio Envelope & Mood-Adaptive Procedural Soundtrack ----------------
 
 def extract_audio_envelope(audio_path: Path, num_frames: int) -> list[float]:
     res = subprocess.run(
@@ -181,22 +413,20 @@ def extract_audio_envelope(audio_path: Path, num_frames: int) -> list[float]:
 def generate_soundtrack_wav(
     total_sec: float,
     cut_times: list[float],
-    beat_times: list[float],
+    mood: str,
     out_wav: Path,
 ) -> None:
-    """Synthesizes a 124 BPM dark-tech bass groove, hi-hats, pre-cut risers, whooshes, and UI clicks."""
     sr = 22050
     total_samples = max(sr, int(round((total_sec + 0.5) * sr)))
     two_pi = 2.0 * math.pi
-    rng = random.Random(1337)
+    rng = random.Random(2027)
 
-    # 8-beat loop at 124 BPM (~3.871s)
-    beat_dur = 60.0 / 124.0
+    bpm = {"fast_tech": 128.0, "lo_fi_code": 96.0}.get(mood, 122.0)
+    beat_dur = 60.0 / bpm
     loop_sec = beat_dur * 8.0
     loop_n = int(round(loop_sec * sr))
     loop_buf = [0.0] * loop_n
 
-    # D-minor tech bass progression (Hz) per beat
     bass_notes = [73.42, 73.42, 87.31, 98.00, 110.00, 98.00, 87.31, 65.41]
     arp_notes = [293.66, 349.23, 440.00, 523.25, 440.00, 349.23, 329.63, 293.66]
 
@@ -208,31 +438,27 @@ def generate_soundtrack_wav(
         sub_t = t % (beat_dur * 0.5)
         sixteenth_t = t % (beat_dur * 0.25)
 
-        # Warm pulsing bassline with subtle 2nd harmonic
         f0 = bass_notes[beat_idx]
-        bass_env = (1.0 - math.exp(-bt * 45.0)) * math.exp(-bt * 4.2)
-        bass = (0.72 * math.sin(two_pi * f0 * t) + 0.28 * math.sin(two_pi * f0 * 2.0 * t)) * bass_env * 0.11
+        bass_env = (1.0 - math.exp(-bt * 42.0)) * math.exp(-bt * 4.0)
+        bass = (0.72 * math.sin(two_pi * f0 * t) + 0.28 * math.sin(two_pi * f0 * 2.0 * t)) * bass_env * 0.14
 
-        # Muffled tight kick on every beat
         kick = 0.0
-        if bt < 0.13:
+        if bt < 0.12:
             k_env = math.exp(-bt * 30.0)
-            k_freq = 105.0 * math.exp(-bt * 16.0) + 46.0
-            kick = math.sin(two_pi * k_freq * bt) * k_env * 0.13
+            k_freq = 110.0 * math.exp(-bt * 16.0) + 46.0
+            kick = math.sin(two_pi * k_freq * bt) * k_env * 0.16
 
-        # Subtle glassy tech pluck on 8th-note offbeats
         arp_f = arp_notes[(int(t / (beat_dur * 0.5))) % 8]
         pluck = 0.0
-        if sub_t < 0.12:
-            pluck = math.sin(two_pi * arp_f * sub_t) * math.exp(-sub_t * 28.0) * 0.022
+        if sub_t < 0.11:
+            pluck = math.sin(two_pi * arp_f * sub_t) * math.exp(-sub_t * 28.0) * 0.028
 
-        # Crisp soft hi-hat on 16ths (high-passed noise)
         hat = 0.0
-        if sixteenth_t < 0.022:
+        if sixteenth_t < 0.02:
             n = rng.uniform(-1.0, 1.0)
             hp = n - prev_hat
             prev_hat = n
-            hat = hp * math.exp(-sixteenth_t * 170.0) * 0.018
+            hat = hp * math.exp(-sixteenth_t * 175.0) * 0.022
 
         loop_buf[i] = bass + kick + pluck + hat
 
@@ -240,10 +466,10 @@ def generate_soundtrack_wav(
     for i in range(total_samples):
         buf[i] = loop_buf[i % loop_n]
 
-    # Stamp pre-cut riser + crisp whoosh + pitched UI hit at each scene cut
-    riser_len = int(0.32 * sr)
+    # Punchy pre-cut riser + crisp whoosh/pop on every micro-beat cut
+    riser_len = int(0.28 * sr)
     for ct in cut_times:
-        start_idx = max(0, int(round((ct - 0.22) * sr)))
+        start_idx = max(0, int(round((ct - 0.18) * sr)))
         prev_lp = 0.0
         for j in range(riser_len):
             idx = start_idx + j
@@ -251,30 +477,18 @@ def generate_soundtrack_wav(
                 break
             u = j / riser_len
             raw_n = rng.uniform(-1.0, 1.0)
-            prev_lp = 0.65 * prev_lp + 0.35 * raw_n
-            # Rises into u=0.72 then drops cleanly
-            env = (u / 0.72) ** 2.2 if u < 0.72 else math.exp(-(u - 0.72) * 14.0)
-            whoosh = prev_lp * env * 0.18
+            prev_lp = 0.62 * prev_lp + 0.38 * raw_n
+            env = (u / 0.68) ** 2.1 if u < 0.68 else math.exp(-(u - 0.68) * 15.0)
+            whoosh = prev_lp * env * 0.22
 
             hit = 0.0
-            if 0.68 <= u <= 0.90:
-                ht = (u - 0.68) * 0.32
-                hit = math.sin(two_pi * (780.0 * math.exp(-ht * 18.0) + 180.0) * ht) * math.exp(-ht * 34.0) * 0.16
+            if 0.64 <= u <= 0.88:
+                ht = (u - 0.64) * 0.28
+                hit = math.sin(two_pi * (860.0 * math.exp(-ht * 20.0) + 190.0) * ht) * math.exp(-ht * 36.0) * 0.18
 
             buf[idx] += whoosh + hit
 
-    # Crisp subtle UI ticks for bullet reveals
-    click_len = int(0.04 * sr)
-    for bt in beat_times:
-        start_idx = max(0, int(round(bt * sr)))
-        for j in range(click_len):
-            idx = start_idx + j
-            if idx >= total_samples:
-                break
-            pt = j / sr
-            buf[idx] += math.sin(two_pi * 1320.0 * pt) * math.exp(-pt * 125.0) * 0.06
-
-    fade_n = int(0.28 * sr)
+    fade_n = int(0.22 * sr)
     pcm = array("h", [0] * total_samples)
     for i in range(total_samples):
         g = 1.0
@@ -292,52 +506,47 @@ def generate_soundtrack_wav(
         wf.writeframes(pcm.tobytes())
 
 
-def choose_visual_module(scene: dict[str, Any], idx: int, total: int, prev_mod: str) -> str:
-    """Maps scene metadata to a distinct animated focal module so no two back-to-back scenes look identical."""
-    vtype = (scene.get("visual_type") or "").lower().strip()
-    nar = (scene.get("narration") or "").lower()
-    metric = (scene.get("highlight_metric") or "").strip()
+# ---------------- Beat Normalization (v4 Native + Legacy Script Compatibility) ----------------
+
+def normalize_scene_module(scene: dict[str, Any], idx: int, total: int, dm_keyword: str) -> tuple[str, dict[str, Any]]:
+    mod = (scene.get("visual_module") or "").strip().lower()
+    payload = dict(scene.get("visual_payload") or {}) if isinstance(scene.get("visual_payload"), dict) else {}
+
+    if mod:
+        if mod == "dm_cta":
+            payload.setdefault("keyword", dm_keyword)
+            payload.setdefault("dm_preview", "Sent you the full setup + checklist!")
+        return mod, payload
+
+    # Legacy v1-v3 script adapter
+    vtype = (scene.get("visual_type") or "").lower()
+    headline = scene.get("headline") or ""
+    metric = scene.get("highlight_metric") or ""
+    bullets = [str(x).strip() for x in (scene.get("bullets") or []) if str(x).strip()]
 
     if idx == total - 1 or vtype == "cta_card":
-        return "dm_phone_cta"
+        return "dm_cta", {"keyword": dm_keyword, "dm_preview": "Sent you the full guide + checklist!"}
     if idx == 0 or vtype == "title_card":
-        return "radar_alert"
-    if vtype == "code_snippet":
-        return "code_xray"
+        return "kinetic_slam", {"words": headline.split()[:5] or ["CHECK", "THIS", "OUT"], "subtag": metric}
     if vtype == "terminal_demo":
-        return "terminal_live"
-    if vtype in ("comparison", "pros_cons"):
-        return "vs_split"
-    if vtype == "stat_card":
-        return "telemetry_gauge"
+        return "terminal_live", {
+            "command": bullets[0] if bullets else "curl -I https://api.local",
+            "output_line": bullets[1] if len(bullets) > 1 else (metric or "200 OK — trace active"),
+        }
+    if vtype == "code_snippet":
+        return "code_xray", {
+            "filename": "inspect.config.json",
+            "lines": bullets[:3] or [metric or "telemetry: enabled"],
+            "flag_label": metric[:16] or "DETECTED",
+        }
     if vtype == "workflow_steps":
-        return "network_flow"
-
-    # Intelligent fallback based on content + anti-repetition
-    candidates = []
+        return "network_flow", {"nodes": (bullets[:2] + [metric])[:3] or ["Client", "Intercept", "Remote"]}
     if re.search(r"\d", metric):
-        candidates.append("telemetry_gauge")
-    if any(k in nar for k in ("track", "proxy", "api", "server", "upload", "beacon", "cloak", "route", "network")):
-        candidates.append("network_flow")
-    if any(k in nar for k in ("code", "config", "flag", "json", "uuid", "script", "cache")):
-        candidates.append("code_xray")
-    if any(k in nar for k in ("terminal", "command", "audit", "lab", "cpu", "memory")):
-        candidates.append("terminal_live")
-    candidates.extend(["network_flow", "telemetry_gauge", "code_xray", "vs_split", "terminal_live"])
-
-    for c in candidates:
-        if c != prev_mod:
-            return c
-    return "network_flow"
+        return "stat_punch", {"number": metric, "label": headline[:24], "context": bullets[0] if bullets else ""}
+    return "broll_focus", {"pexels_query": "dark developer coding screen", "big_label": headline, "sub_label": bullets[0] if bullets else metric}
 
 
-def extract_number_parts(text: str) -> tuple[str, float, str]:
-    """Splits e.g. '75+ Params' into ('', 75.0, '+ Params') for odometer animations."""
-    m = re.search(r"([^\d]*)(\d+(?:\.\d+)?)(.*)", text or "")
-    if not m:
-        return ("", 0.0, text or "")
-    return (m.group(1), float(m.group(2)), m.group(3))
-
+# ---------------- v4 Playwright Motion-Graphics Template ----------------
 
 HTML_TEMPLATE = r"""<!doctype html>
 <html>
@@ -345,338 +554,268 @@ HTML_TEMPLATE = r"""<!doctype html>
 <meta charset="utf-8" />
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
+  html, body {
     width: 1080px; height: 1920px; overflow: hidden;
     background: #050811;
     color: #f8fafc;
     font-family: 'DejaVu Sans', 'Liberation Sans', system-ui, sans-serif;
     position: relative;
   }
-  #bgCanvas {
-    position: absolute; inset: 0; width: 1080px; height: 1920px; z-index: 0;
+  body.transparent { background: transparent !important; }
+  #bgCanvas { position: absolute; inset: 0; width: 1080px; height: 1920px; z-index: 0; }
+  #artLayer {
+    position: absolute; inset: 0; z-index: 1; overflow: hidden; display: none;
+  }
+  #artImg {
+    width: 112%; height: 112%; object-fit: cover;
+    position: absolute; top: -6%; left: -6%;
+    filter: contrast(1.08) saturate(1.12) brightness(0.76);
+  }
+  .art-vignette {
+    position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgba(5,8,17,0.78) 0%, rgba(5,8,17,0.22) 38%, rgba(5,8,17,0.88) 82%, rgba(5,8,17,0.96) 100%);
+  }
+  #brollScrim {
+    position: absolute; inset: 0; z-index: 1; display: none;
+    background: linear-gradient(180deg, rgba(5,8,17,0.68) 0%, rgba(5,8,17,0.18) 42%, rgba(5,8,17,0.82) 84%, rgba(5,8,17,0.94) 100%);
   }
   #flashOverlay {
-    position: absolute; inset: 0; z-index: 20; pointer-events: none;
-    background: radial-gradient(circle at 50% 45%, rgba(__ACCENT_RGB__, 0.55), transparent 72%);
+    position: absolute; inset: 0; z-index: 30; pointer-events: none;
+    background: radial-gradient(circle at 50% 42%, rgba(__ACCENT_RGB__, 0.55), transparent 72%);
     opacity: 0;
   }
-  .frame {
-    position: relative; z-index: 2;
-    width: 100%; height: 100%;
-    padding: 76px 64px 480px 64px;
-    display: flex; flex-direction: column;
-  }
-  .top-bar {
-    display: flex; justify-content: space-between; align-items: center;
-    margin-bottom: 18px;
-  }
-  .brand {
-    font-size: 26px; font-weight: 900; letter-spacing: 0.14em; color: #e2e8f0;
-    display: flex; align-items: center; gap: 10px;
-  }
-  .brand-dot {
-    width: 14px; height: 14px; border-radius: 50%;
-    background: __ACCENT__; box-shadow: 0 0 18px __ACCENT__;
-  }
-  .brand span { color: __ACCENT__; }
-  .meta-right { display: flex; align-items: center; gap: 14px; }
-  .scene-tag {
-    font-family: 'DejaVu Sans Mono', monospace;
-    font-size: 21px; font-weight: 800; color: #94a3b8;
-  }
-  .pillar {
-    font-size: 19px; font-weight: 800; letter-spacing: 0.1em;
-    color: __ACCENT__; background: rgba(__ACCENT_RGB__, 0.16);
-    border: 1.5px solid rgba(__ACCENT_RGB__, 0.55);
-    padding: 8px 18px; border-radius: 999px;
-  }
-  .progress-track {
-    width: 100%; height: 7px; border-radius: 999px;
-    background: rgba(255,255,255,0.12); overflow: hidden; margin-bottom: 34px;
+
+  /* Minimal sleek creator HUD (no cluttered dashboard chrome) */
+  .top-prog {
+    position: absolute; top: 0; left: 0; right: 0; height: 9px;
+    background: rgba(255,255,255,0.12); z-index: 25;
   }
   #progressFill {
-    height: 100%; width: 0%; border-radius: 999px;
+    height: 100%; width: 0%;
     background: linear-gradient(90deg, __ACCENT__, #ffffff);
   }
-  #camera {
-    flex: 1; display: flex; flex-direction: column; justify-content: space-between;
-    transform-origin: 50% 45%;
+  .hud {
+    position: absolute; top: 52px; left: 56px; right: 56px; z-index: 20;
+    display: flex; justify-content: space-between; align-items: center;
   }
-  .head-block { display: flex; flex-direction: column; gap: 16px; }
-  .badge {
-    align-self: flex-start;
+  .wm {
+    display: flex; align-items: center; gap: 10px;
+    font-size: 22px; font-weight: 900; letter-spacing: 0.14em;
+    color: rgba(248,250,252,0.86);
+    background: rgba(5,8,17,0.52); border: 1px solid rgba(255,255,255,0.14);
+    padding: 9px 18px; border-radius: 999px;
+  }
+  .wm-dot { width: 11px; height: 11px; border-radius: 50%; background: __ACCENT__; box-shadow: 0 0 14px __ACCENT__; }
+  .wm span { color: __ACCENT__; }
+  .pillar-pill {
     font-family: 'DejaVu Sans Mono', monospace;
-    font-size: 26px; font-weight: 800; letter-spacing: 0.05em;
+    font-size: 19px; font-weight: 800; letter-spacing: 0.1em;
     color: #ffffff; background: rgba(__ACCENT_RGB__, 0.24);
-    border: 2px solid __ACCENT__;
-    padding: 10px 22px; border-radius: 12px;
+    border: 1.5px solid __ACCENT__; padding: 9px 18px; border-radius: 999px;
+  }
+
+  /* Main center-upper safe zone (leaves bottom 490px clean for YT/IG UI + crisp captions) */
+  #camera {
+    position: absolute; top: 136px; left: 56px; right: 56px; bottom: 480px; z-index: 10;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    transform-origin: 50% 48%;
+  }
+
+  /* Module 1: Kinetic Slam */
+  .slam-wrap {
+    width: 100%; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 22px;
+  }
+  .slam-sub {
+    font-family: 'DejaVu Sans Mono', monospace; font-size: 28px; font-weight: 900;
+    letter-spacing: 0.12em; color: #050811; background: __ACCENT__;
+    padding: 12px 26px; border-radius: 12px; opacity: 0;
+  }
+  .slam-stack { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 100%; }
+  .slam-word {
+    font-size: 118px; font-weight: 900; line-height: 0.98; letter-spacing: -0.03em;
+    color: #ffffff; text-transform: uppercase;
+    text-shadow: 0 14px 40px rgba(0,0,0,0.85);
     opacity: 0;
   }
-  h1 {
-    font-size: 72px; line-height: 1.07; font-weight: 900;
-    letter-spacing: -0.025em; color: #ffffff;
-    text-shadow: 0 8px 28px rgba(0,0,0,0.75);
-  }
-  .hword { display: inline-block; opacity: 0; margin-right: 12px; }
+  .slam-word.accent { color: __ACCENT__; text-shadow: 0 0 46px rgba(__ACCENT_RGB__, 0.7); }
 
-  /* Dedicated Animated Focal Graphic Stage */
-  #heroStage {
-    position: relative;
-    width: 100%;
-    height: 690px;
-    margin: 22px 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+  /* Module 2: Live Source Receipt */
+  .receipt-wrap {
+    width: 100%; display: flex; flex-direction: column; gap: 28px; align-items: center;
   }
-
-  /* Compact kinetic bullet strip below hero visual */
-  .strip { display: flex; flex-direction: column; gap: 14px; }
-  .strip-item {
-    display: flex; align-items: center; gap: 18px;
-    background: rgba(15, 23, 42, 0.86);
-    border: 2px solid rgba(255,255,255,0.12);
-    border-radius: 18px; padding: 20px 24px;
-    font-size: 31px; font-weight: 700; color: #e2e8f0;
-    opacity: 0;
-  }
-  .strip-item.active {
-    border-color: __ACCENT__;
-    background: rgba(__ACCENT_RGB__, 0.18);
-    color: #ffffff;
-  }
-  .strip-bar {
-    width: 8px; height: 34px; border-radius: 99px; background: __ACCENT__; flex-shrink: 0;
-  }
-
-  /* Module 1: Radar Alert */
-  .radar-wrap {
-    position: relative; width: 640px; height: 640px;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .radar-svg { width: 620px; height: 620px; overflow: visible; }
-  .radar-chip {
-    position: absolute; font-family: 'DejaVu Sans Mono', monospace;
-    font-size: 23px; font-weight: 800; color: #ffffff;
-    background: rgba(10, 16, 30, 0.94); border: 2px solid __ACCENT__;
-    padding: 12px 20px; border-radius: 14px;
-    box-shadow: 0 12px 30px rgba(0,0,0,0.65);
-    opacity: 0;
-  }
-  .radar-chip.c0 { top: 44px; left: -90px; }
-  .radar-chip.c1 { bottom: 64px; right: -90px; }
-
-  /* Module 2: Network Flow */
-  .net-wrap { width: 100%; height: 100%; position: relative; }
-  .net-svg { width: 100%; height: 100%; overflow: visible; }
-
-  /* Module 3: Telemetry Gauge + Bars */
-  .gauge-wrap {
-    width: 100%; height: 100%;
-    background: rgba(12, 19, 34, 0.88);
-    border: 2px solid rgba(__ACCENT_RGB__, 0.45);
-    border-radius: 28px; padding: 36px;
-    display: flex; flex-direction: column; justify-content: space-between;
-  }
-  .gauge-top { display: flex; align-items: center; justify-content: space-between; gap: 28px; }
-  .gauge-ring-box { position: relative; width: 310px; height: 310px; flex-shrink: 0; }
-  .gauge-num {
-    position: absolute; inset: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; text-align: center;
-  }
-  .gauge-big {
-    font-family: 'DejaVu Sans Mono', monospace;
-    font-size: 72px; font-weight: 900; color: #ffffff; line-height: 1;
-  }
-  .gauge-sub { font-size: 22px; font-weight: 700; color: __ACCENT__; margin-top: 8px; }
-  .gauge-bars { flex: 1; display: flex; flex-direction: column; gap: 20px; }
-  .gbar-row { display: flex; flex-direction: column; gap: 8px; }
-  .gbar-lbl {
-    display: flex; justify-content: space-between;
-    font-family: 'DejaVu Sans Mono', monospace; font-size: 22px; color: #cbd5e1; font-weight: 700;
-  }
-  .gbar-track { height: 18px; border-radius: 99px; background: rgba(255,255,255,0.10); overflow: hidden; }
-  .gbar-fill { height: 100%; width: 0%; border-radius: 99px; background: linear-gradient(90deg, __ACCENT__, #ffffff); }
-  .gauge-foot {
-    display: flex; gap: 16px; padding-top: 22px; border-top: 1px solid rgba(255,255,255,0.10);
-  }
-  .g-pill {
-    flex: 1; background: rgba(__ACCENT_RGB__, 0.14); border: 1.5px solid rgba(__ACCENT_RGB__, 0.45);
-    border-radius: 16px; padding: 18px; text-align: center;
-    font-size: 26px; font-weight: 800; color: #f8fafc;
-  }
-
-  /* Module 4 & 5: IDE Code X-Ray + Live Terminal */
-  .ide-win {
-    width: 100%; height: 100%;
-    background: #0b101b; border: 2px solid rgba(__ACCENT_RGB__, 0.65);
+  .browser-card {
+    width: 100%; background: #0d1322; border: 2.5px solid rgba(__ACCENT_RGB__, 0.7);
     border-radius: 26px; overflow: hidden;
-    display: flex; flex-direction: column;
-    box-shadow: 0 26px 70px rgba(0,0,0,0.75);
-    position: relative;
+    box-shadow: 0 32px 80px rgba(0,0,0,0.8);
+    transform-origin: center center;
+  }
+  .b-chrome {
+    display: flex; align-items: center; gap: 10px;
+    background: #161f33; padding: 16px 22px;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+  }
+  .dot { width: 14px; height: 14px; border-radius: 50%; }
+  .dot.r { background: #ef4444; } .dot.y { background: #f59e0b; } .dot.g { background: #22c55e; }
+  .b-url {
+    margin-left: 10px; flex: 1; font-family: 'DejaVu Sans Mono', monospace;
+    font-size: 21px; color: #cbd5e1; background: rgba(5,8,17,0.65);
+    padding: 8px 16px; border-radius: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .b-shot {
+    position: relative; width: 100%; height: 610px; overflow: hidden; background: #090e1a;
+  }
+  .b-shot img { width: 100%; height: 100%; object-fit: cover; object-position: top center; filter: brightness(0.92) contrast(1.06); }
+  .b-fallback {
+    width: 100%; height: 100%; padding: 48px;
+    display: flex; flex-direction: column; justify-content: center; gap: 22px;
+    background: radial-gradient(circle at 20% 20%, rgba(__ACCENT_RGB__, 0.2), #090e1a 70%);
+  }
+  .b-fb-src { font-family: 'DejaVu Sans Mono', monospace; font-size: 26px; font-weight: 800; color: __ACCENT__; }
+  .b-fb-title { font-size: 52px; font-weight: 900; line-height: 1.15; color: #ffffff; }
+  .hl-overlay {
+    position: absolute; left: 26px; right: 26px; bottom: 26px;
+    background: rgba(5, 8, 17, 0.92); border: 2px solid __ACCENT__;
+    border-radius: 20px; padding: 24px 28px;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.75);
+  }
+  .hl-tag {
+    font-family: 'DejaVu Sans Mono', monospace; font-size: 20px; font-weight: 900;
+    color: __ACCENT__; letter-spacing: 0.12em; margin-bottom: 10px;
+  }
+  .hl-quote {
+    position: relative; display: inline; font-size: 36px; font-weight: 800; line-height: 1.3; color: #ffffff;
+    background-image: linear-gradient(120deg, rgba(__ACCENT_RGB__, 0.48), rgba(__ACCENT_RGB__, 0.48));
+    background-repeat: no-repeat; background-position: 0 85%; background-size: 0% 42%;
+    padding: 2px 6px;
+  }
+
+  /* Module 3 & 4: B-Roll Focus & AI Art Overlay */
+  .media-card {
+    width: 100%; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 26px;
+  }
+  .media-tag {
+    font-family: 'DejaVu Sans Mono', monospace; font-size: 25px; font-weight: 900;
+    letter-spacing: 0.12em; color: #050811; background: __ACCENT__;
+    padding: 10px 24px; border-radius: 12px; opacity: 0;
+  }
+  .media-big {
+    font-size: 84px; font-weight: 900; line-height: 1.04; letter-spacing: -0.025em;
+    color: #ffffff; text-shadow: 0 12px 36px rgba(0,0,0,0.92);
+    opacity: 0;
+  }
+  .media-sub {
+    background: rgba(8, 13, 25, 0.80); border: 2px solid rgba(__ACCENT_RGB__, 0.65);
+    border-radius: 20px; padding: 22px 32px;
+    font-size: 36px; font-weight: 700; color: #f1f5f9;
+    box-shadow: 0 18px 46px rgba(0,0,0,0.65);
+    opacity: 0;
+  }
+
+  /* Module 5: Stat Punch (Verified Real Number Only) */
+  .stat-wrap {
+    width: 100%; background: rgba(10, 16, 30, 0.88);
+    border: 2.5px solid rgba(__ACCENT_RGB__, 0.6); border-radius: 32px;
+    padding: 54px 44px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 24px;
+    box-shadow: 0 28px 80px rgba(0,0,0,0.75);
+  }
+  .stat-ring-wrap { position: relative; width: 420px; height: 420px; display: flex; align-items: center; justify-content: center; }
+  .stat-big {
+    position: absolute; font-family: 'DejaVu Sans Mono', monospace;
+    font-size: 112px; font-weight: 900; color: #ffffff;
+    text-shadow: 0 0 36px rgba(__ACCENT_RGB__, 0.75);
+  }
+  .stat-lbl { font-size: 52px; font-weight: 900; color: __ACCENT__; line-height: 1.1; }
+  .stat-ctx { font-size: 33px; font-weight: 600; color: #cbd5e1; max-width: 820px; }
+
+  /* Module 6 & 7: Terminal Live & Code X-Ray */
+  .ide-win {
+    width: 100%; background: #0a0f1a; border: 2.5px solid rgba(__ACCENT_RGB__, 0.7);
+    border-radius: 26px; overflow: hidden;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.8);
   }
   .ide-bar {
-    display: flex; align-items: center; gap: 12px;
-    background: #141c2c; padding: 20px 26px;
+    display: flex; align-items: center; gap: 11px;
+    background: #141d2e; padding: 20px 26px;
     border-bottom: 1px solid rgba(255,255,255,0.08);
   }
-  .dot { width: 16px; height: 16px; border-radius: 50%; }
-  .dot.r { background: #ef4444; } .dot.y { background: #f59e0b; } .dot.g { background: #22c55e; }
-  .ide-title {
-    margin-left: 10px; font-family: 'DejaVu Sans Mono', monospace;
-    font-size: 23px; color: #94a3b8; flex: 1;
-  }
-  .ide-pill {
-    font-family: 'DejaVu Sans Mono', monospace; font-size: 18px; font-weight: 900;
-    color: #050811; background: __ACCENT__; padding: 5px 14px; border-radius: 8px;
+  .ide-title { margin-left: 10px; font-family: 'DejaVu Sans Mono', monospace; font-size: 23px; color: #94a3b8; flex: 1; }
+  .ide-badge {
+    font-family: 'DejaVu Sans Mono', monospace; font-size: 19px; font-weight: 900;
+    color: #050811; background: __ACCENT__; padding: 6px 14px; border-radius: 8px;
   }
   .ide-body {
-    flex: 1; padding: 30px 28px; position: relative;
+    padding: 42px 32px; position: relative; min-height: 460px;
     font-family: 'DejaVu Sans Mono', monospace;
-    display: flex; flex-direction: column; justify-content: center; gap: 22px;
+    display: flex; flex-direction: column; justify-content: center; gap: 28px;
   }
   .scan-beam {
-    position: absolute; left: 0; right: 0; height: 68px;
-    background: linear-gradient(90deg, rgba(__ACCENT_RGB__, 0.28), rgba(__ACCENT_RGB__, 0.06));
-    border-left: 6px solid __ACCENT__; pointer-events: none; top: 40px;
+    position: absolute; left: 0; right: 0; height: 76px;
+    background: linear-gradient(90deg, rgba(__ACCENT_RGB__, 0.28), rgba(__ACCENT_RGB__, 0.04));
+    border-left: 6px solid __ACCENT__; top: 60px; pointer-events: none;
   }
   .code-row {
-    position: relative; z-index: 2;
-    display: flex; align-items: center; gap: 18px;
-    font-size: 29px; line-height: 1.35; opacity: 0;
+    position: relative; z-index: 2; display: flex; align-items: center; gap: 18px;
+    font-size: 32px; line-height: 1.35; color: #f1f5f9; opacity: 0;
   }
   .ln { color: #475569; width: 42px; text-align: right; flex-shrink: 0; }
-  .kw { color: #c084fc; font-weight: 700; }
-  .fn { color: __ACCENT__; font-weight: 800; }
-  .str { color: #86efac; }
-  .warn-tag {
-    margin-left: auto; font-size: 19px; font-weight: 900;
-    color: #ffffff; background: __ACCENT__; padding: 6px 14px; border-radius: 8px;
-  }
-  .term-row {
-    font-size: 29px; line-height: 1.35; color: #e2e8f0; min-height: 44px;
-  }
-  .term-prompt { color: __ACCENT__; font-weight: 900; }
-  .term-log {
-    font-size: 25px; padding: 14px 18px; border-radius: 12px;
-    background: rgba(__ACCENT_RGB__, 0.14); border-left: 5px solid __ACCENT__;
-    color: #f8fafc; opacity: 0;
+  .term-cmd { font-size: 34px; line-height: 1.38; color: #ffffff; word-break: break-word; }
+  .term-p { color: __ACCENT__; font-weight: 900; }
+  .term-out {
+    font-size: 29px; padding: 20px 24px; border-radius: 14px;
+    background: rgba(__ACCENT_RGB__, 0.16); border-left: 6px solid __ACCENT__;
+    color: #f8fafc; opacity: 0; word-break: break-word;
   }
   .cursor {
-    display: inline-block; width: 14px; height: 30px; background: __ACCENT__;
+    display: inline-block; width: 15px; height: 34px; background: __ACCENT__;
     vertical-align: middle; margin-left: 4px; opacity: 0;
   }
 
-  /* Module 6: VS Split */
-  .vs-wrap {
-    width: 100%; height: 100%; display: flex; flex-direction: column;
-    justify-content: center; gap: 26px; position: relative;
-  }
-  .vs-card {
-    flex: 1; border-radius: 26px; padding: 34px 36px;
-    display: flex; flex-direction: column; justify-content: center; gap: 16px;
-    opacity: 0;
-  }
-  .vs-card.bad {
-    background: linear-gradient(135deg, rgba(239,68,68,0.22), rgba(15,23,42,0.92));
-    border: 2.5px solid #ef4444;
-  }
-  .vs-card.good {
-    background: linear-gradient(135deg, rgba(__ACCENT_RGB__,0.24), rgba(15,23,42,0.92));
-    border: 2.5px solid __ACCENT__;
-  }
-  .vs-tag {
-    font-family: 'DejaVu Sans Mono', monospace; font-size: 23px; font-weight: 900; letter-spacing: 0.12em;
-  }
-  .vs-card.bad .vs-tag { color: #f87171; }
-  .vs-card.good .vs-tag { color: __ACCENT__; }
-  .vs-txt { font-size: 40px; font-weight: 800; line-height: 1.2; color: #ffffff; }
-  .vs-badge {
-    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-    width: 96px; height: 96px; border-radius: 50%;
-    background: #050811; border: 3px solid #ffffff;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 34px; font-weight: 900; color: #ffffff; z-index: 5;
-  }
+  /* Module 8: Network Flow */
+  .net-wrap { width: 100%; height: 760px; }
 
-  /* Module 7: Simulated Comment -> Auto-DM Phone CTA */
-  .phone-wrap {
-    width: 100%; height: 100%; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 28px;
-  }
+  /* Module 9: Simulated Comment -> Instant DM CTA */
+  .cta-wrap { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 32px; }
+  .cta-head { font-size: 64px; font-weight: 900; text-align: center; color: #ffffff; line-height: 1.08; }
   .dm-notif {
-    width: 860px; background: rgba(15, 23, 42, 0.96);
+    width: 100%; background: rgba(14, 22, 39, 0.96);
     border: 2.5px solid __ACCENT__; border-radius: 26px;
-    padding: 26px 30px; display: flex; align-items: center; gap: 22px;
-    box-shadow: 0 24px 60px rgba(__ACCENT_RGB__, 0.35);
-    opacity: 0;
+    padding: 28px 30px; display: flex; align-items: center; gap: 22px;
+    box-shadow: 0 24px 64px rgba(__ACCENT_RGB__, 0.35); opacity: 0;
   }
-  .dm-icon {
+  .dm-ico {
     width: 72px; height: 72px; border-radius: 20px; background: __ACCENT__;
     color: #050811; font-size: 38px; font-weight: 900;
     display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .dm-meta { flex: 1; }
-  .dm-app { font-size: 22px; font-weight: 800; color: __ACCENT__; letter-spacing: 0.08em; }
-  .dm-msg { font-size: 31px; font-weight: 700; color: #ffffff; margin-top: 6px; }
-  .comment-mock {
-    width: 860px; background: #0d1322; border: 2px solid rgba(255,255,255,0.16);
-    border-radius: 28px; padding: 34px; display: flex; flex-direction: column; gap: 22px;
+  .dm-app { font-family: 'DejaVu Sans Mono', monospace; font-size: 21px; font-weight: 900; color: __ACCENT__; letter-spacing: 0.08em; }
+  .dm-msg { font-size: 32px; font-weight: 700; color: #ffffff; margin-top: 6px; }
+  .cm-box {
+    width: 100%; background: #0d1322; border: 2px solid rgba(255,255,255,0.18);
+    border-radius: 28px; padding: 34px; display: flex; flex-direction: column; gap: 20px;
   }
-  .cm-lbl {
-    font-family: 'DejaVu Sans Mono', monospace; font-size: 22px; color: #94a3b8; font-weight: 700;
-  }
+  .cm-lbl { font-family: 'DejaVu Sans Mono', monospace; font-size: 22px; color: #94a3b8; font-weight: 700; }
   .cm-bar {
     display: flex; align-items: center; gap: 18px;
-    background: #060a14; border: 2px solid __ACCENT__; border-radius: 999px;
-    padding: 18px 22px 18px 34px;
+    background: #050811; border: 2.5px solid __ACCENT__; border-radius: 999px;
+    padding: 18px 20px 18px 34px;
   }
-  #cmTyped {
-    flex: 1; font-family: 'DejaVu Sans Mono', monospace;
-    font-size: 48px; font-weight: 900; letter-spacing: 0.1em; color: #ffffff;
-  }
-  #cmSend {
-    background: __ACCENT__; color: #050811; font-size: 26px; font-weight: 900;
-    padding: 16px 32px; border-radius: 999px;
-  }
-
-  /* Voice-reactive EQ */
-  .eq-wrap {
-    position: absolute; left: 96px; right: 96px; bottom: 425px; height: 64px;
-    display: flex; align-items: center; justify-content: center; gap: 11px; z-index: 4;
-  }
-  .eq-bar {
-    width: 12px; height: 10px; border-radius: 999px;
-    background: linear-gradient(180deg, #ffffff, __ACCENT__);
-    opacity: 0.9;
-  }
+  #cmTyped { flex: 1; font-family: 'DejaVu Sans Mono', monospace; font-size: 52px; font-weight: 900; letter-spacing: 0.1em; color: #ffffff; }
+  #cmSend { background: __ACCENT__; color: #050811; font-size: 26px; font-weight: 900; padding: 16px 34px; border-radius: 999px; }
 </style>
 </head>
 <body>
   <canvas id="bgCanvas" width="1080" height="1920"></canvas>
+  <div id="artLayer"><img id="artImg" /><div class="art-vignette"></div></div>
+  <div id="brollScrim"></div>
   <div id="flashOverlay"></div>
 
-  <div class="frame">
-    <div class="top-bar">
-      <div class="brand"><span class="brand-dot"></span>ZERO<span>REPEATS</span></div>
-      <div class="meta-right">
-        <div class="scene-tag" id="sceneTag"></div>
-        <div class="pillar" id="pillarTag"></div>
-      </div>
-    </div>
-    <div class="progress-track"><div id="progressFill"></div></div>
-
-    <div id="camera">
-      <div class="head-block">
-        <div class="badge" id="badgeEl"></div>
-        <h1 id="headlineEl"></h1>
-      </div>
-      <div id="heroStage"></div>
-      <div class="strip" id="stripEl"></div>
-    </div>
+  <div class="top-prog"><div id="progressFill"></div></div>
+  <div class="hud">
+    <div class="wm"><span class="wm-dot"></span>ZERO<span>REPEATS</span></div>
+    <div class="pillar-pill" id="pillarPill"></div>
   </div>
 
-  <div class="eq-wrap" id="eqWrap"></div>
+  <div id="camera"></div>
 
 <script>
 (() => {
@@ -692,238 +831,163 @@ HTML_TEMPLATE = r"""<!doctype html>
   };
   const esc = (s) => String(s || "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
 
-  // Populate top chrome
-  document.getElementById("sceneTag").textContent = `0${CFG.idx + 1}/0${CFG.total}`;
-  document.getElementById("pillarTag").textContent = (CFG.pillar || "TECH").toUpperCase();
-
-  const badgeEl = document.getElementById("badgeEl");
-  if (CFG.metric) {
-    badgeEl.textContent = CFG.metric;
-  } else {
-    badgeEl.style.display = "none";
-  }
-
-  const headlineEl = document.getElementById("headlineEl");
-  const hWords = (CFG.headline || "").split(/\s+/).filter(Boolean);
-  headlineEl.innerHTML = hWords.map((w) => `<span class="hword">${esc(w)}</span>`).join(" ");
-  const hwordEls = Array.from(headlineEl.querySelectorAll(".hword"));
-
-  // Build EQ bars
-  const eqWrap = document.getElementById("eqWrap");
-  eqWrap.innerHTML = Array.from({ length: 30 }, () => `<div class="eq-bar"></div>`).join("");
-  const eqBars = Array.from(eqWrap.querySelectorAll(".eq-bar"));
-
-  // Build bottom compact strip (hidden on modules that already showcase bullets inside hero)
-  const stripEl = document.getElementById("stripEl");
-  const bullets = CFG.bullets || [];
-  const showStrip = !["vs_split", "code_xray", "terminal_live", "dm_phone_cta"].includes(CFG.module);
-  if (showStrip && bullets.length) {
-    stripEl.innerHTML = bullets.slice(0, 2).map((b) =>
-      `<div class="strip-item"><span class="strip-bar"></span><span>${esc(b)}</span></div>`
-    ).join("");
-  } else {
-    stripEl.style.display = "none";
-  }
-  const stripItems = Array.from(stripEl.querySelectorAll(".strip-item"));
-
-  // Build Hero Module DOM
-  const hero = document.getElementById("heroStage");
-  const mod = CFG.module;
   const accent = CFG.accent;
   const [ar, ag, ab] = CFG.rgb;
+  const mod = CFG.module;
+  const p = CFG.payload || {};
 
-  if (mod === "radar_alert") {
-    const b0 = bullets[0] || "LIVE SIGNAL DETECTED";
-    const b1 = bullets[1] || "DEEP AUDIT ACTIVE";
-    hero.innerHTML = `
-      <div class="radar-wrap">
-        <svg class="radar-svg" viewBox="0 0 600 600">
-          <defs>
-            <radialGradient id="rg" cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stop-color="rgba(${ar},${ag},${ab},0.32)"/>
-              <stop offset="100%" stop-color="rgba(${ar},${ag},${ab},0)"/>
-            </radialGradient>
-            <linearGradient id="sweepG" x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stop-color="rgba(${ar},${ag},${ab},0)"/>
-              <stop offset="100%" stop-color="rgba(${ar},${ag},${ab},0.65)"/>
-            </linearGradient>
-          </defs>
-          <circle cx="300" cy="300" r="270" fill="url(#rg)"/>
-          <circle cx="300" cy="300" r="260" fill="none" stroke="rgba(${ar},${ag},${ab},0.35)" stroke-width="2" stroke-dasharray="10 10"/>
-          <circle cx="300" cy="300" r="190" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="2"/>
-          <circle cx="300" cy="300" r="120" fill="none" stroke="rgba(${ar},${ag},${ab},0.55)" stroke-width="2.5"/>
-          <line x1="30" y1="300" x2="570" y2="300" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
-          <line x1="300" y1="30" x2="300" y2="570" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
-          <g id="radarSweep" transform="rotate(0 300 300)">
-            <path d="M300 300 L300 40 A260 260 0 0 1 484 116 Z" fill="url(#sweepG)"/>
-            <line x1="300" y1="300" x2="300" y2="40" stroke="${accent}" stroke-width="4"/>
-          </g>
-          <circle id="pulseRing" cx="300" cy="300" r="70" fill="none" stroke="${accent}" stroke-width="4" opacity="0.8"/>
-          <rect x="242" y="242" width="116" height="116" rx="24" fill="#0b1222" stroke="${accent}" stroke-width="4"/>
-          <path d="M300 266 L332 280 L332 308 C332 328 318 342 300 348 C282 342 268 328 268 308 L268 280 Z"
-                fill="rgba(${ar},${ag},${ab},0.28)" stroke="#ffffff" stroke-width="3.5"/>
-          <circle id="blip1" cx="420" cy="195" r="10" fill="${accent}"/>
-          <circle id="blip2" cx="185" cy="395" r="9" fill="#ffffff"/>
-          <circle id="blip3" cx="405" cy="410" r="8" fill="${accent}"/>
-        </svg>
-        <div class="radar-chip c0" id="rChip0">${esc(b0.slice(0, 26))}</div>
-        <div class="radar-chip c1" id="rChip1">${esc(b1.slice(0, 26))}</div>
+  document.getElementById("pillarPill").textContent = (CFG.pillar || "TECH").toUpperCase();
+
+  // Configure background layer mode
+  const canvas = document.getElementById("bgCanvas");
+  const ctx = canvas.getContext("2d");
+  const artLayer = document.getElementById("artLayer");
+  const artImg = document.getElementById("artImg");
+  const brollScrim = document.getElementById("brollScrim");
+
+  if (CFG.transparent_bg) {
+    document.body.classList.add("transparent");
+    canvas.style.display = "none";
+    brollScrim.style.display = "block";
+  } else if (CFG.art_img) {
+    canvas.style.display = "none";
+    artImg.src = CFG.art_img;
+    artLayer.style.display = "block";
+  }
+
+  // Mount module-specific DOM
+  const cam = document.getElementById("camera");
+
+  if (mod === "kinetic_slam") {
+    const words = (Array.isArray(p.words) && p.words.length ? p.words : (CFG.headline || "CHECK THIS OUT").split(/\s+/)).slice(0, 5);
+    const subtag = p.subtag || CFG.metric || "";
+    cam.innerHTML = `
+      <div class="slam-wrap">
+        ${subtag ? `<div class="slam-sub" id="slamSub">${esc(subtag)}</div>` : ""}
+        <div class="slam-stack">
+          ${words.map((w, i) => `<div class="slam-word ${i === words.length - 1 ? "accent" : ""}" data-si="${i}">${esc(w)}</div>`).join("")}
+        </div>
       </div>`;
-  } else if (mod === "network_flow") {
-    const n1 = (bullets[0] || "LOCAL CLIENT").slice(0, 28);
-    const n2 = (CFG.metric || "HIDDEN LAYER").slice(0, 28);
-    const n3 = (bullets[1] || "REMOTE ENDPOINT").slice(0, 28);
-    hero.innerHTML = `
-      <div class="net-wrap">
-        <svg class="net-svg" viewBox="0 0 952 680">
-          <defs>
-            <linearGradient id="pipeG" x1="0%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stop-color="${accent}" stop-opacity="0.9"/>
-              <stop offset="100%" stop-color="#ffffff" stop-opacity="0.8"/>
-            </linearGradient>
-          </defs>
-          <!-- Connecting vertical & curved spine paths -->
-          <path d="M 476 155 L 476 285" stroke="rgba(${ar},${ag},${ab},0.35)" stroke-width="8" stroke-dasharray="14 10"/>
-          <path d="M 476 415 L 476 545" stroke="rgba(${ar},${ag},${ab},0.35)" stroke-width="8" stroke-dasharray="14 10"/>
-          <path id="wire1" d="M 476 155 L 476 285" stroke="url(#pipeG)" stroke-width="8" stroke-dasharray="130" stroke-dashoffset="130"/>
-          <path id="wire2" d="M 476 415 L 476 545" stroke="url(#pipeG)" stroke-width="8" stroke-dasharray="130" stroke-dashoffset="130"/>
-
-          <!-- Animated data packets -->
-          <circle id="pkt1" cx="476" cy="155" r="13" fill="#ffffff" stroke="${accent}" stroke-width="5"/>
-          <circle id="pkt2" cx="476" cy="415" r="13" fill="#ffffff" stroke="${accent}" stroke-width="5"/>
-
-          <!-- Node 1 -->
-          <g id="node0" opacity="0">
-            <rect x="76" y="25" width="800" height="130" rx="24" fill="#0d1526" stroke="${accent}" stroke-width="3"/>
-            <rect x="104" y="55" width="70" height="70" rx="16" fill="rgba(${ar},${ag},${ab},0.22)" stroke="${accent}" stroke-width="2"/>
-            <text x="139" y="102" text-anchor="middle" fill="${accent}" font-size="30" font-weight="900" font-family="DejaVu Sans Mono">01</text>
-            <text x="200" y="80" fill="#94a3b8" font-size="21" font-weight="800" letter-spacing="2">STAGE 01 • SOURCE</text>
-            <text x="200" y="122" fill="#ffffff" font-size="33" font-weight="800">${esc(n1)}</text>
-          </g>
-
-          <!-- Node 2 -->
-          <g id="node1" opacity="0">
-            <rect x="76" y="285" width="800" height="130" rx="24" fill="#131c31" stroke="#ffffff" stroke-width="3"/>
-            <rect x="104" y="315" width="70" height="70" rx="16" fill="${accent}"/>
-            <text x="139" y="362" text-anchor="middle" fill="#050811" font-size="30" font-weight="900" font-family="DejaVu Sans Mono">02</text>
-            <text x="200" y="340" fill="${accent}" font-size="21" font-weight="800" letter-spacing="2">STAGE 02 • INTERCEPT</text>
-            <text x="200" y="382" fill="#ffffff" font-size="33" font-weight="800">${esc(n2)}</text>
-          </g>
-
-          <!-- Node 3 -->
-          <g id="node2" opacity="0">
-            <rect x="76" y="545" width="800" height="130" rx="24" fill="#0d1526" stroke="${accent}" stroke-width="3"/>
-            <rect x="104" y="575" width="70" height="70" rx="16" fill="rgba(${ar},${ag},${ab},0.22)" stroke="${accent}" stroke-width="2"/>
-            <text x="139" y="622" text-anchor="middle" fill="${accent}" font-size="30" font-weight="900" font-family="DejaVu Sans Mono">03</text>
-            <text x="200" y="600" fill="#94a3b8" font-size="21" font-weight="800" letter-spacing="2">STAGE 03 • IMPACT</text>
-            <text x="200" y="642" fill="#ffffff" font-size="33" font-weight="800">${esc(n3)}</text>
-          </g>
-        </svg>
-      </div>`;
-  } else if (mod === "telemetry_gauge") {
-    const label1 = (bullets[0] || "Telemetry Signals").slice(0, 22);
-    const label2 = (bullets[1] || "Identity Correlation").slice(0, 22);
-    hero.innerHTML = `
-      <div class="gauge-wrap">
-        <div class="gauge-top">
-          <div class="gauge-ring-box">
-            <svg viewBox="0 0 300 300" width="310" height="310">
-              <circle cx="150" cy="150" r="124" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="22"/>
-              <circle id="gaugeArc" cx="150" cy="150" r="124" fill="none" stroke="${accent}" stroke-width="22"
-                      stroke-linecap="round" stroke-dasharray="779" stroke-dashoffset="779" transform="rotate(-90 150 150)"/>
-            </svg>
-            <div class="gauge-num">
-              <div class="gauge-big" id="gaugeVal">0</div>
-              <div class="gauge-sub" id="gaugeSub">${esc(CFG.num_suffix || "MEASURED")}</div>
-            </div>
+  } else if (mod === "source_receipt") {
+    const urlStr = p.source_url || "https://news.ycombinator.com";
+    const srcName = p.source_name || "VERIFIED SOURCE";
+    const quote = p.highlight_quote || CFG.headline || "Live technical receipt";
+    const shotHtml = CFG.receipt_img
+      ? `<img src="${CFG.receipt_img}" />`
+      : `<div class="b-fallback"><div class="b-fb-src">LIVE RECEIPT • ${esc(srcName.toUpperCase())}</div><div class="b-fb-title">${esc(CFG.headline)}</div></div>`;
+    cam.innerHTML = `
+      <div class="receipt-wrap">
+        <div class="browser-card" id="bCard">
+          <div class="b-chrome">
+            <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+            <div class="b-url">${esc(urlStr)}</div>
           </div>
-          <div class="gauge-bars">
-            <div class="gbar-row">
-              <div class="gbar-lbl"><span>SIGNAL DENSITY</span><span id="gp0">0%</span></div>
-              <div class="gbar-track"><div class="gbar-fill" id="gf0"></div></div>
-            </div>
-            <div class="gbar-row">
-              <div class="gbar-lbl"><span>EXPOSURE INDEX</span><span id="gp1">0%</span></div>
-              <div class="gbar-track"><div class="gbar-fill" id="gf1"></div></div>
-            </div>
-            <div class="gbar-row">
-              <div class="gbar-lbl"><span>PAYLOAD RATE</span><span id="gp2">0%</span></div>
-              <div class="gbar-track"><div class="gbar-fill" id="gf2"></div></div>
+          <div class="b-shot">
+            ${shotHtml}
+            <div class="hl-overlay">
+              <div class="hl-tag">RECEIPT • ${esc(srcName.toUpperCase())}</div>
+              <div><span class="hl-quote" id="hlQuote">${esc(quote)}</span></div>
             </div>
           </div>
         </div>
-        <div class="gauge-foot">
-          <div class="g-pill">${esc(label1)}</div>
-          <div class="g-pill">${esc(label2)}</div>
+      </div>`;
+  } else if (mod === "broll_focus" || mod === "ai_art") {
+    const tag = p.overlay_tag || CFG.metric || "";
+    const big = p.big_label || CFG.headline || "";
+    const sub = p.sub_label || (CFG.bullets && CFG.bullets[0]) || "";
+    cam.innerHTML = `
+      <div class="media-card">
+        ${tag ? `<div class="media-tag" id="mTag">${esc(tag)}</div>` : ""}
+        <div class="media-big" id="mBig">${esc(big)}</div>
+        ${sub ? `<div class="media-sub" id="mSub">${esc(sub)}</div>` : ""}
+      </div>`;
+  } else if (mod === "stat_punch") {
+    const numStr = String(p.number || CFG.metric || "").trim();
+    const lbl = p.label || CFG.headline || "";
+    const ctxTxt = p.context || (CFG.bullets && CFG.bullets[0]) || "";
+    cam.innerHTML = `
+      <div class="stat-wrap">
+        <div class="stat-ring-wrap">
+          <svg viewBox="0 0 360 360" width="420" height="420">
+            <circle cx="180" cy="180" r="154" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="20"/>
+            <circle id="statArc" cx="180" cy="180" r="154" fill="none" stroke="${accent}" stroke-width="20"
+                    stroke-linecap="round" stroke-dasharray="968" stroke-dashoffset="968" transform="rotate(-90 180 180)"/>
+          </svg>
+          <div class="stat-big" id="statVal">${esc(numStr || "!")}</div>
+        </div>
+        <div class="stat-lbl">${esc(lbl)}</div>
+        ${ctxTxt ? `<div class="stat-ctx">${esc(ctxTxt)}</div>` : ""}
+      </div>`;
+  } else if (mod === "terminal_live") {
+    const cmd = p.command || (CFG.bullets && CFG.bullets[0]) || "mitmproxy --mode regular";
+    const out = p.output_line || (CFG.bullets && CFG.bullets[1]) || "[LIVE] outbound traffic captured";
+    cam.innerHTML = `
+      <div class="ide-win">
+        <div class="ide-bar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <div class="ide-title">zsh — zerorepeats</div>
+          <div class="ide-badge">TERMINAL</div>
+        </div>
+        <div class="ide-body">
+          <div class="term-cmd"><span class="term-p">$ </span><span id="tCmd"></span><span class="cursor" id="tCur"></span></div>
+          <div class="term-out" id="tOut">${esc(out)}</div>
         </div>
       </div>`;
   } else if (mod === "code_xray") {
-    const flag = CFG.metric || "device_telemetry_v2";
-    const c1 = bullets[0] || "Collect hardware fingerprint";
-    const c2 = bullets[1] || "Transmit telemetry payload";
-    hero.innerHTML = `
+    const fname = p.filename || "inspect.json";
+    const flag = p.flag_label || "FLAGGED";
+    const lines = (Array.isArray(p.lines) && p.lines.length ? p.lines : (CFG.bullets || [CFG.headline])).slice(0, 4);
+    cam.innerHTML = `
       <div class="ide-win">
         <div class="ide-bar">
           <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-          <span class="ide-title">audit-inspect.ts — ZeroRepeats</span>
-          <span class="ide-pill">X-RAY</span>
+          <div class="ide-title">${esc(fname)}</div>
+          <div class="ide-badge">${esc(flag)}</div>
         </div>
         <div class="ide-body">
           <div class="scan-beam" id="scanBeam"></div>
-          <div class="code-row" data-ci="0"><span class="ln">01</span><span><span class="kw">const</span> <span class="fn">target</span> = <span class="str">"${esc(flag.slice(0, 26))}"</span>;</span></div>
-          <div class="code-row" data-ci="1"><span class="ln">02</span><span><span class="kw">await</span> <span class="fn">capture</span>(<span class="str">"${esc(c1.slice(0, 28))}"</span>);</span></div>
-          <div class="code-row" data-ci="2"><span class="ln">03</span><span><span class="kw">await</span> <span class="fn">dispatch</span>(<span class="str">"${esc(c2.slice(0, 28))}"</span>);</span></div>
-          <div class="code-row" data-ci="3"><span class="ln">04</span><span><span class="kw">status</span>: <span class="fn">ACTIVE_BEACON</span></span><span class="warn-tag">FLAGGED</span></div>
+          ${lines.map((ln, i) => `<div class="code-row" data-ci="${i}"><span class="ln">0${i + 1}</span><span>${esc(ln)}</span></div>`).join("")}
         </div>
       </div>`;
-  } else if (mod === "terminal_live") {
-    const cmd1 = bullets[0] || "mitmproxy --mode transparent";
-    const cmd2 = bullets[1] || "inspect --payload headers";
-    const tag = CFG.metric || "LIVE TRACE";
-    hero.innerHTML = `
-      <div class="ide-win">
-        <div class="ide-bar">
-          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-          <span class="ide-title">zsh — security-audit</span>
-          <span class="ide-pill">LIVE</span>
-        </div>
-        <div class="ide-body">
-          <div class="term-row" data-full="${esc(cmd1)}"><span class="term-prompt">$ </span><span class="t-out"></span><span class="cursor"></span></div>
-          <div class="term-log" data-ti="0">[TRACE] ${esc(tag)} — packet intercepted</div>
-          <div class="term-row" data-full="${esc(cmd2)}"><span class="term-prompt">$ </span><span class="t-out"></span><span class="cursor"></span></div>
-          <div class="term-log" data-ti="1">[AUDIT] Outbound payload verified &amp; logged</div>
-        </div>
-      </div>`;
-  } else if (mod === "vs_split") {
-    const badTxt = bullets[0] || "Default Black-Box Wrappers";
-    const goodTxt = bullets[1] || "Audited Zero-Fluff Stack";
-    hero.innerHTML = `
-      <div class="vs-wrap">
-        <div class="vs-card bad" id="vsBad">
-          <div class="vs-tag">✕ DEFAULT / RISK</div>
-          <div class="vs-txt">${esc(badTxt)}</div>
-        </div>
-        <div class="vs-badge" id="vsBadge">VS</div>
-        <div class="vs-card good" id="vsGood">
-          <div class="vs-tag">✓ ENGINEERED FIX</div>
-          <div class="vs-txt">${esc(goodTxt)}</div>
-        </div>
+  } else if (mod === "network_flow") {
+    const nodes = (Array.isArray(p.nodes) && p.nodes.length >= 2 ? p.nodes : [CFG.headline, CFG.metric || "Hidden Layer", (CFG.bullets && CFG.bullets[0]) || "Remote Endpoint"]).slice(0, 3);
+    while (nodes.length < 3) nodes.push("Result");
+    cam.innerHTML = `
+      <div class="net-wrap">
+        <svg viewBox="0 0 968 740" width="100%" height="100%">
+          <path d="M 484 165 L 484 305" stroke="rgba(${ar},${ag},${ab},0.35)" stroke-width="8" stroke-dasharray="14 10"/>
+          <path d="M 484 445 L 484 585" stroke="rgba(${ar},${ag},${ab},0.35)" stroke-width="8" stroke-dasharray="14 10"/>
+          <path id="wire1" d="M 484 165 L 484 305" stroke="${accent}" stroke-width="8" stroke-dasharray="140" stroke-dashoffset="140"/>
+          <path id="wire2" d="M 484 445 L 484 585" stroke="${accent}" stroke-width="8" stroke-dasharray="140" stroke-dashoffset="140"/>
+          <circle id="pkt1" cx="484" cy="165" r="14" fill="#ffffff" stroke="${accent}" stroke-width="5"/>
+          <circle id="pkt2" cx="484" cy="445" r="14" fill="#ffffff" stroke="${accent}" stroke-width="5"/>
+          ${nodes.map((txt, k) => {
+            const y = 30 + k * 275;
+            const hi = k === 1;
+            return `<g id="nd${k}" opacity="0">
+              <rect x="64" y="${y}" width="840" height="135" rx="24" fill="${hi ? "#141f36" : "#0c1324"}" stroke="${hi ? "#ffffff" : accent}" stroke-width="3"/>
+              <rect x="92" y="${y + 32}" width="72" height="72" rx="16" fill="${hi ? accent : `rgba(${ar},${ag},${ab},0.22)`}"/>
+              <text x="128" y="${y + 80}" text-anchor="middle" fill="${hi ? "#050811" : accent}" font-size="30" font-weight="900" font-family="DejaVu Sans Mono">0${k + 1}</text>
+              <text x="192" y="${y + 80}" fill="#ffffff" font-size="36" font-weight="800">${esc(String(txt).slice(0, 32))}</text>
+            </g>`;
+          }).join("")}
+        </svg>
       </div>`;
   } else {
-    // dm_phone_cta
-    const kw = (CFG.dm_keyword || "STACK").toUpperCase();
-    const sub = bullets[0] || "Instant guide + full local checklist";
-    hero.innerHTML = `
-      <div class="phone-wrap">
+    const kw = String(p.keyword || CFG.dm_keyword || "STACK").toUpperCase();
+    const dmPrev = p.dm_preview || "Just sent you the full checklist + script!";
+    cam.innerHTML = `
+      <div class="cta-wrap">
+        <div class="cta-head">${esc(CFG.headline || "Want the exact setup?")}</div>
         <div class="dm-notif" id="dmNotif">
-          <div class="dm-icon">✓</div>
-          <div class="dm-meta">
-            <div class="dm-app">ZEROREPEATS • INSTANT DM SENT</div>
-            <div class="dm-msg">${esc(sub.slice(0, 44))}</div>
+          <div class="dm-ico">✓</div>
+          <div>
+            <div class="dm-app">ZEROREPEATS • AUTO-DM</div>
+            <div class="dm-msg">${esc(dmPrev)}</div>
           </div>
         </div>
-        <div class="comment-mock">
-          <div class="cm-lbl">ADD A COMMENT BELOW...</div>
+        <div class="cm-box">
+          <div class="cm-lbl">COMMENT BELOW TO GET IT INSTANTLY</div>
           <div class="cm-bar">
             <div id="cmTyped"></div>
             <div id="cmSend">POST</div>
@@ -932,19 +996,16 @@ HTML_TEMPLATE = r"""<!doctype html>
       </div>`;
   }
 
-  // Live Canvas Background Engine (3D perspective grid + particles + constellation + voice orb)
-  const canvas = document.getElementById("bgCanvas");
-  const ctx = canvas.getContext("2d");
-  const particles = Array.from({ length: 34 }, (_, i) => ({
-    x: ((i * 197 + CFG.idx * 73) % 1080),
-    y: ((i * 313 + CFG.idx * 131) % 1920),
-    vx: ((i % 2 === 0 ? 1 : -1) * (12 + (i % 5) * 7)),
-    vy: -(18 + (i % 7) * 9),
-    r: 2.2 + (i % 4) * 1.4,
+  // Animated 3D Canvas fallback world (used when neither Pixabay B-roll nor FLUX art is active)
+  const particles = Array.from({ length: 28 }, (_, i) => ({
+    x: (i * 211 + CFG.idx * 89) % 1080,
+    y: (i * 337 + CFG.idx * 127) % 1920,
+    vx: (i % 2 === 0 ? 1 : -1) * (14 + (i % 5) * 6),
+    vy: -(20 + (i % 6) * 9),
+    r: 2.2 + (i % 3) * 1.4,
   }));
 
-  function drawBackground(t, amp) {
-    // Base dark gradient
+  function drawCanvasBg(t, amp) {
     const bg = ctx.createLinearGradient(0, 0, 0, 1920);
     bg.addColorStop(0, "#050812");
     bg.addColorStop(0.5, "#0a1122");
@@ -952,19 +1013,16 @@ HTML_TEMPLATE = r"""<!doctype html>
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, 1080, 1920);
 
-    // Voice-reactive top ambient glow
-    const orbX = 540 + Math.sin(t * 1.3 + CFG.idx) * 120;
-    const orbY = 520 + Math.cos(t * 0.9) * 80;
-    const orbR = 460 + amp * 130;
-    const g1 = ctx.createRadialGradient(orbX, orbY, 20, orbX, orbY, orbR);
-    g1.addColorStop(0, `rgba(${ar},${ag},${ab},${(0.26 + amp * 0.14).toFixed(3)})`);
+    const orbX = 540 + Math.sin(t * 1.4 + CFG.idx) * 140;
+    const orbY = 620 + Math.cos(t * 1.0) * 90;
+    const g1 = ctx.createRadialGradient(orbX, orbY, 20, orbX, orbY, 480 + amp * 150);
+    g1.addColorStop(0, `rgba(${ar},${ag},${ab},${(0.24 + amp * 0.14).toFixed(3)})`);
     g1.addColorStop(1, `rgba(${ar},${ag},${ab},0)`);
     ctx.fillStyle = g1;
     ctx.fillRect(0, 0, 1080, 1920);
 
-    // Subtle 3D perspective scrolling floor grid at bottom
-    const horizon = 1320;
-    ctx.strokeStyle = `rgba(${ar},${ag},${ab},0.15)`;
+    const horizon = 1340;
+    ctx.strokeStyle = `rgba(${ar},${ag},${ab},0.16)`;
     ctx.lineWidth = 1.5;
     for (let i = -8; i <= 8; i++) {
       ctx.beginPath();
@@ -972,196 +1030,140 @@ HTML_TEMPLATE = r"""<!doctype html>
       ctx.lineTo(540 + i * 240, 1920);
       ctx.stroke();
     }
-    for (let j = 0; j < 10; j++) {
-      const p = ((j / 10) + (t * 0.35) % 1) % 1;
-      const y = horizon + Math.pow(p, 1.9) * (1920 - horizon);
-      ctx.strokeStyle = `rgba(${ar},${ag},${ab},${(0.05 + p * 0.22).toFixed(3)})`;
+    for (let j = 0; j < 9; j++) {
+      const prog = ((j / 9) + (t * 0.42) % 1) % 1;
+      const y = horizon + Math.pow(prog, 1.9) * (1920 - horizon);
+      ctx.strokeStyle = `rgba(${ar},${ag},${ab},${(0.05 + prog * 0.22).toFixed(3)})`;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(1080, y);
       ctx.stroke();
     }
 
-    // Floating particles + connecting lines
-    const pts = particles.map((pt) => ({
-      x: ((pt.x + pt.vx * t) % 1080 + 1080) % 1080,
-      y: ((pt.y + pt.vy * t) % 1920 + 1920) % 1920,
-      r: pt.r,
-    }));
-    ctx.strokeStyle = `rgba(${ar},${ag},${ab},0.11)`;
-    ctx.lineWidth = 1.2;
-    for (let i = 0; i < pts.length; i++) {
-      for (let j = i + 1; j < pts.length; j++) {
-        const dx = pts[i].x - pts[j].x;
-        const dy = pts[i].y - pts[j].y;
-        if (dx * dx + dy * dy < 32000) {
-          ctx.beginPath();
-          ctx.moveTo(pts[i].x, pts[i].y);
-          ctx.lineTo(pts[j].x, pts[j].y);
-          ctx.stroke();
-        }
-      }
-    }
-    for (const pt of pts) {
-      ctx.fillStyle = `rgba(${ar},${ag},${ab},0.55)`;
+    for (const pt of particles) {
+      const px = ((pt.x + pt.vx * t) % 1080 + 1080) % 1080;
+      const py = ((pt.y + pt.vy * t) % 1920 + 1920) % 1920;
+      ctx.fillStyle = `rgba(${ar},${ag},${ab},0.52)`;
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+      ctx.arc(px, py, pt.r, 0, Math.PI * 2);
       ctx.fill();
     }
   }
 
   const flashEl = document.getElementById("flashOverlay");
   const fillEl = document.getElementById("progressFill");
-  const cameraEl = document.getElementById("camera");
 
-  function renderFrame(t, dur, amp, globalProg) {
-    drawBackground(t, amp);
+  window.renderFrame = function(t, dur, amp, globalProg) {
+    if (!CFG.transparent_bg && !CFG.art_img) {
+      drawCanvasBg(t, amp);
+    } else if (CFG.art_img) {
+      const z = 1.0 + (t / Math.max(1, dur)) * 0.11;
+      const panX = Math.sin(t * 0.7 + CFG.idx) * 18;
+      artImg.style.transform = `translate3d(${panX.toFixed(1)}px, 0, 0) scale(${z.toFixed(4)})`;
+    }
+
     fillEl.style.width = `${clamp(globalProg * 100, 0, 100).toFixed(2)}%`;
 
-    // Impact flash + energetic whip-in camera on scene cut
-    const flash = Math.max(0, 1 - t / 0.16);
-    flashEl.style.opacity = (flash * 0.65).toFixed(3);
+    // Crisp punch flash + micro-shake on beat cut
+    const flash = Math.max(0, 1 - t / 0.13);
+    flashEl.style.opacity = (flash * 0.55).toFixed(3);
 
-    const enter = easeOutCubic(t / 0.22);
-    const shake = t < 0.18 ? Math.sin(t * 95) * (1 - t / 0.18) * 7 : 0;
-    const tx = (1 - enter) * 70 + shake;
-    const sc = (0.94 + 0.06 * enter) * (1 + (t / Math.max(1, dur)) * 0.025);
-    cameraEl.style.transform = `translate3d(${tx.toFixed(1)}px, 0, 0) scale(${sc.toFixed(4)})`;
-    cameraEl.style.opacity = enter.toFixed(3);
+    const enter = easeOutCubic(t / 0.18);
+    const shake = t < 0.14 ? Math.sin(t * 105) * (1 - t / 0.14) * 8 : 0;
+    const sc = (0.93 + 0.07 * enter) * (1 + (t / Math.max(1, dur)) * 0.035);
+    cam.style.transform = `translate3d(${((1 - enter) * 52 + shake).toFixed(1)}px, 0, 0) scale(${sc.toFixed(4)})`;
+    cam.style.opacity = enter.toFixed(3);
 
-    // Badge + kinetic headline words
-    if (badgeEl.style.display !== "none") {
-      const bp = clamp((t - 0.03) / 0.22, 0, 1);
-      badgeEl.style.opacity = bp.toFixed(3);
-      badgeEl.style.transform = `scale(${easeOutBack(bp).toFixed(3)})`;
-    }
-    hwordEls.forEach((el, i) => {
-      const wp = clamp((t - (0.05 + i * 0.055)) / 0.20, 0, 1);
-      el.style.opacity = wp.toFixed(3);
-      el.style.transform = `translateY(${((1 - easeOutBack(wp)) * 28).toFixed(1)}px)`;
-    });
-
-    // Bottom strip items
-    stripItems.forEach((el, i) => {
-      const startT = Math.max(0.45, (0.20 + i * 0.34) * dur);
-      const rp = clamp((t - startT) / 0.25, 0, 1);
-      el.style.opacity = rp.toFixed(3);
-      el.style.transform = `translateY(${((1 - easeOutBack(rp)) * 30).toFixed(1)}px)`;
-      const nextT = i === stripItems.length - 1 ? dur + 1 : Math.max(0.45, (0.20 + (i + 1) * 0.34) * dur);
-      el.classList.toggle("active", t >= startT && t < nextT);
-    });
-
-    // Module-specific live animations
-    if (mod === "radar_alert") {
-      const sweep = document.getElementById("radarSweep");
-      const ring = document.getElementById("pulseRing");
-      const angle = (t * 140) % 360;
-      sweep.setAttribute("transform", `rotate(${angle.toFixed(1)} 300 300)`);
-      const pr = 65 + ((t * 130) % 195);
-      ring.setAttribute("r", pr.toFixed(1));
-      ring.setAttribute("opacity", (1 - (pr - 65) / 195).toFixed(2));
-      ["blip1", "blip2", "blip3"].forEach((id, k) => {
-        const b = document.getElementById(id);
-        b.setAttribute("opacity", (0.35 + 0.65 * Math.abs(Math.sin(t * 5 + k * 1.9))).toFixed(2));
+    if (mod === "kinetic_slam") {
+      const sub = document.getElementById("slamSub");
+      if (sub) {
+        const sp = clamp((t - 0.02) / 0.18, 0, 1);
+        sub.style.opacity = sp.toFixed(3);
+        sub.style.transform = `scale(${easeOutBack(sp).toFixed(3)})`;
+      }
+      const ws = Array.from(cam.querySelectorAll(".slam-word"));
+      const gap = Math.min(0.26, (dur * 0.55) / Math.max(1, ws.length));
+      ws.forEach((el, i) => {
+        const wp = clamp((t - (0.04 + i * gap)) / 0.18, 0, 1);
+        const s = 1.45 - 0.45 * easeOutBack(wp);
+        el.style.opacity = wp.toFixed(3);
+        el.style.transform = `scale(${s.toFixed(3)})`;
       });
-      ["rChip0", "rChip1"].forEach((id, k) => {
-        const ch = document.getElementById(id);
-        const cp = clamp((t - (0.35 + k * 0.45)) / 0.26, 0, 1);
-        ch.style.opacity = cp.toFixed(3);
-        ch.style.transform = `translateY(${((1 - easeOutBack(cp)) * 26).toFixed(1)}px)`;
-      });
-    } else if (mod === "network_flow") {
-      [0, 1, 2].forEach((k) => {
-        const nd = document.getElementById(`node${k}`);
-        const np = clamp((t - (0.12 + k * 0.42)) / 0.28, 0, 1);
-        nd.setAttribute("opacity", np.toFixed(3));
-      });
-      const w1 = easeOutCubic((t - 0.30) / 0.40);
-      const w2 = easeOutCubic((t - 0.72) / 0.40);
-      document.getElementById("wire1").setAttribute("stroke-dashoffset", (130 * (1 - w1)).toFixed(1));
-      document.getElementById("wire2").setAttribute("stroke-dashoffset", (130 * (1 - w2)).toFixed(1));
-      const p1 = (t * 1.15) % 1;
-      const p2 = ((t * 1.15) + 0.5) % 1;
-      document.getElementById("pkt1").setAttribute("cy", (155 + p1 * 130).toFixed(1));
-      document.getElementById("pkt2").setAttribute("cy", (415 + p2 * 130).toFixed(1));
-    } else if (mod === "telemetry_gauge") {
-      const p = easeOutCubic((t - 0.12) / Math.min(1.6, dur * 0.55));
-      const targetVal = CFG.num_val || 88;
-      const curVal = Math.round(targetVal * p);
-      document.getElementById("gaugeVal").textContent = `${CFG.num_prefix || ""}${curVal}`;
-      document.getElementById("gaugeArc").setAttribute("stroke-dashoffset", (779 * (1 - 0.82 * p)).toFixed(1));
-      const targets = [92, 78, 86];
-      targets.forEach((tv, k) => {
-        const bp = easeOutCubic((t - (0.25 + k * 0.22)) / 0.75);
-        const wobble = Math.sin(t * 7 + k) * 3 * amp;
-        const pct = clamp(tv * bp + wobble, 0, 99);
-        document.getElementById(`gf${k}`).style.width = `${pct.toFixed(1)}%`;
-        document.getElementById(`gp${k}`).textContent = `${Math.round(pct)}%`;
-      });
+    } else if (mod === "source_receipt") {
+      const card = document.getElementById("bCard");
+      const tilt = (1 - enter) * -3.5 + Math.sin(t * 1.1) * 0.8;
+      card.style.transform = `rotate(${tilt.toFixed(2)}deg)`;
+      const hl = document.getElementById("hlQuote");
+      const hp = easeOutCubic((t - 0.25) / Math.min(1.1, dur * 0.45));
+      hl.style.backgroundSize = `${(hp * 100).toFixed(1)}% 42%`;
+    } else if (mod === "broll_focus" || mod === "ai_art") {
+      const tag = document.getElementById("mTag");
+      const big = document.getElementById("mBig");
+      const sub = document.getElementById("mSub");
+      if (tag) {
+        const tp = clamp((t - 0.04) / 0.2, 0, 1);
+        tag.style.opacity = tp.toFixed(3);
+        tag.style.transform = `scale(${easeOutBack(tp).toFixed(3)})`;
+      }
+      if (big) {
+        const bp = clamp((t - 0.08) / 0.24, 0, 1);
+        big.style.opacity = bp.toFixed(3);
+        big.style.transform = `translateY(${((1 - easeOutBack(bp)) * 34).toFixed(1)}px)`;
+      }
+      if (sub) {
+        const sp = clamp((t - 0.34) / 0.26, 0, 1);
+        sub.style.opacity = sp.toFixed(3);
+        sub.style.transform = `translateY(${((1 - easeOutBack(sp)) * 28).toFixed(1)}px)`;
+      }
+    } else if (mod === "stat_punch") {
+      const prog = easeOutCubic((t - 0.06) / Math.min(1.1, dur * 0.55));
+      document.getElementById("statArc").setAttribute("stroke-dashoffset", (968 * (1 - 0.84 * prog)).toFixed(1));
+      if (CFG.has_num) {
+        const cur = CFG.num_is_float ? (CFG.num_val * prog).toFixed(1) : Math.round(CFG.num_val * prog);
+        document.getElementById("statVal").textContent = `${CFG.num_prefix}${cur}${CFG.num_suffix}`;
+      }
+    } else if (mod === "terminal_live") {
+      const fullCmd = String(p.command || "");
+      const chars = Math.floor(clamp((t - 0.08) / Math.min(1.1, dur * 0.45), 0, 1) * fullCmd.length);
+      document.getElementById("tCmd").textContent = fullCmd.slice(0, chars);
+      document.getElementById("tCur").style.opacity = (Math.floor(t * 5) % 2 === 0) ? "1" : "0";
+      const outEl = document.getElementById("tOut");
+      const op = clamp((t - Math.min(1.25, dur * 0.52)) / 0.22, 0, 1);
+      outEl.style.opacity = op.toFixed(3);
+      outEl.style.transform = `translateX(${((1 - easeOutCubic(op)) * 26).toFixed(1)}px)`;
     } else if (mod === "code_xray") {
-      const rows = Array.from(hero.querySelectorAll(".code-row"));
+      const rows = Array.from(cam.querySelectorAll(".code-row"));
       rows.forEach((row, k) => {
-        const rp = clamp((t - (0.18 + k * 0.32)) / 0.25, 0, 1);
+        const rp = clamp((t - (0.08 + k * 0.22)) / 0.22, 0, 1);
         row.style.opacity = rp.toFixed(3);
-        row.style.transform = `translateX(${((1 - easeOutCubic(rp)) * 34).toFixed(1)}px)`;
+        row.style.transform = `translateX(${((1 - easeOutCubic(rp)) * 28).toFixed(1)}px)`;
       });
       const beam = document.getElementById("scanBeam");
-      const activeRow = Math.min(rows.length - 1, Math.floor((t / Math.max(1, dur)) * rows.length));
-      beam.style.top = `${115 + activeRow * 108}px`;
-    } else if (mod === "terminal_live") {
-      const tRows = Array.from(hero.querySelectorAll(".term-row"));
-      const tLogs = Array.from(hero.querySelectorAll(".term-log"));
-      tRows.forEach((row, k) => {
-        const full = row.dataset.full || "";
-        const startT = k === 0 ? 0.18 : Math.min(dur * 0.48, 2.0);
-        const chars = Math.floor(clamp((t - startT) / 0.95, 0, 1) * full.length);
-        row.querySelector(".t-out").textContent = full.slice(0, chars);
-        const cur = row.querySelector(".cursor");
-        const active = t >= startT && (chars < full.length || k === tRows.length - 1);
-        cur.style.opacity = active && (Math.floor(t * 4) % 2 === 0) ? "1" : "0";
+      const active = Math.min(rows.length - 1, Math.floor((t / Math.max(0.8, dur)) * rows.length));
+      beam.style.top = `${95 + active * 92}px`;
+    } else if (mod === "network_flow") {
+      [0, 1, 2].forEach((k) => {
+        const np = clamp((t - (0.06 + k * 0.30)) / 0.22, 0, 1);
+        document.getElementById(`nd${k}`).setAttribute("opacity", np.toFixed(3));
       });
-      tLogs.forEach((lg, k) => {
-        const startT = k === 0 ? 1.15 : Math.min(dur * 0.68, 3.0);
-        const lp = clamp((t - startT) / 0.25, 0, 1);
-        lg.style.opacity = lp.toFixed(3);
-        lg.style.transform = `translateX(${((1 - easeOutCubic(lp)) * 28).toFixed(1)}px)`;
-      });
-    } else if (mod === "vs_split") {
-      const p1 = clamp((t - 0.15) / 0.30, 0, 1);
-      const p2 = clamp((t - 0.55) / 0.30, 0, 1);
-      const bad = document.getElementById("vsBad");
-      const good = document.getElementById("vsGood");
-      const vs = document.getElementById("vsBadge");
-      bad.style.opacity = p1.toFixed(3);
-      bad.style.transform = `translateX(${((1 - easeOutBack(p1)) * -80).toFixed(1)}px)`;
-      good.style.opacity = p2.toFixed(3);
-      good.style.transform = `translateX(${((1 - easeOutBack(p2)) * 80).toFixed(1)}px)`;
-      vs.style.transform = `translate(-50%, -50%) scale(${(0.85 + 0.15 * easeOutBack(p2) + amp * 0.08).toFixed(3)})`;
-    } else if (mod === "dm_phone_cta") {
-      const kw = (CFG.dm_keyword || "STACK").toUpperCase();
-      const typedN = Math.floor(clamp((t - 0.25) / 0.75, 0, 1) * kw.length);
+      document.getElementById("wire1").setAttribute("stroke-dashoffset", (140 * (1 - easeOutCubic((t - 0.18) / 0.32))).toFixed(1));
+      document.getElementById("wire2").setAttribute("stroke-dashoffset", (140 * (1 - easeOutCubic((t - 0.48) / 0.32))).toFixed(1));
+      document.getElementById("pkt1").setAttribute("cy", (165 + ((t * 1.4) % 1) * 140).toFixed(1));
+      document.getElementById("pkt2").setAttribute("cy", (445 + ((t * 1.4 + 0.5) % 1) * 140).toFixed(1));
+    } else if (mod === "dm_cta") {
+      const kw = String(p.keyword || CFG.dm_keyword || "STACK").toUpperCase();
+      const typedN = Math.floor(clamp((t - 0.12) / 0.55, 0, 1) * kw.length);
       document.getElementById("cmTyped").textContent = kw.slice(0, typedN);
       const sendBtn = document.getElementById("cmSend");
-      const sent = t >= 1.15;
+      const sent = t >= 0.78;
       sendBtn.textContent = sent ? "SENT ✓" : "POST";
-      sendBtn.style.transform = sent ? `scale(${(1 + 0.06 * Math.sin(t * 7)).toFixed(3)})` : "scale(1)";
+      sendBtn.style.transform = sent ? `scale(${(1 + 0.06 * Math.sin(t * 8)).toFixed(3)})` : "scale(1)";
       const notif = document.getElementById("dmNotif");
-      const np = clamp((t - 1.25) / 0.32, 0, 1);
+      const np = clamp((t - 0.85) / 0.28, 0, 1);
       notif.style.opacity = np.toFixed(3);
-      notif.style.transform = `translateY(${((1 - easeOutBack(np)) * -50).toFixed(1)}px)`;
+      notif.style.transform = `translateY(${((1 - easeOutBack(np)) * -44).toFixed(1)}px)`;
     }
-
-    // Voice-reactive 30-bar EQ
-    const mid = (eqBars.length - 1) / 2;
-    eqBars.forEach((bar, i) => {
-      const dist = 1 - Math.abs(i - mid) / (mid + 1);
-      const wave = 0.45 + 0.55 * Math.sin(t * 15 + i * 0.65);
-      const h = 8 + amp * 54 * dist * wave;
-      bar.style.height = `${h.toFixed(1)}px`;
-    });
-  }
-
-  window.renderFrame = renderFrame;
+  };
 })();
 </script>
 </body>
@@ -1169,7 +1171,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 """
 
 
-def build_v3_scene_html(cfg: dict[str, Any]) -> str:
+def build_v4_scene_html(cfg: dict[str, Any]) -> str:
     r, g, b = cfg["rgb"]
     safe_json = json.dumps(cfg).replace("</", "<\\/")
     return (
@@ -1180,12 +1182,19 @@ def build_v3_scene_html(cfg: dict[str, Any]) -> str:
     )
 
 
-def chunk_scene_words(words: list[dict[str, Any]], max_chars: int = 18, max_words: int = 3) -> list[list[dict[str, Any]]]:
-    """Groups words within a single scene so captions never clip horizontally or bleed across cuts."""
+def extract_stat_number(raw: str) -> tuple[bool, str, float, str, bool]:
+    m = re.search(r"([^\d]*)(\d+(?:\.\d+)?)(.*)", raw or "")
+    if not m:
+        return (False, "", 0.0, "", False)
+    return (True, m.group(1), float(m.group(2)), m.group(3), "." in m.group(2))
+
+
+# ---------------- Scene-Locked, Zero-Clip Captions ----------------
+
+def chunk_scene_words(words: list[dict[str, Any]], max_chars: int = 16, max_words: int = 3) -> list[list[dict[str, Any]]]:
     groups: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
     cur_len = 0
-
     for w in words:
         txt = (w.get("text") or "").strip()
         if not txt:
@@ -1195,23 +1204,32 @@ def chunk_scene_words(words: list[dict[str, Any]], max_chars: int = 18, max_word
             groups.append(cur)
             cur = []
             cur_len = 0
-
         cur.append(w)
         cur_len += len(txt) + (1 if len(cur) > 1 else 0)
-
         if txt[-1] in ".?!,:;":
             groups.append(cur)
             cur = []
             cur_len = 0
-
     if cur:
         groups.append(cur)
     return groups
 
 
-def write_ass_subtitles(scene_word_lists: list[list[dict[str, Any]]], accent_hex: str, ass_path: Path) -> None:
+def write_ass_subtitles(
+    scene_word_lists: list[list[dict[str, Any]]],
+    accent_hex: str,
+    caption_style: str,
+    ass_path: Path,
+) -> None:
     accent_bgr = hex_to_ass_bgr(accent_hex)
-    header = """[Script Info]
+    if caption_style == "highlight_box":
+        style_line = "Style: Default,DejaVu Sans,54,&H00FFFFFF,&H0000FFFF,&H00000000,&HB0000000,1,0,0,0,100,100,0,0,3,10,0,2,85,85,290,1"
+    elif caption_style == "minimal_bold":
+        style_line = "Style: Default,DejaVu Sans,54,&H00FFFFFF,&H0000FFFF,&H00000000,&H60000000,1,0,0,0,100,100,0,0,1,4,2,2,85,85,290,1"
+    else:
+        style_line = "Style: Default,DejaVu Sans,60,&H00FFFFFF,&H0000FFFF,&H00000000,&HA0000000,1,0,0,0,100,100,0,0,1,7,3,2,85,85,295,1"
+
+    header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
@@ -1219,26 +1237,25 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,58,&H00FFFFFF,&H0000FFFF,&H00000000,&HA0000000,1,0,0,0,100,100,0,0,1,6,3,2,90,90,260,1
+{style_line}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
-
     for scene_words in scene_word_lists:
-        for group in chunk_scene_words(scene_words, max_chars=18, max_words=3):
+        for group in chunk_scene_words(scene_words, max_chars=16, max_words=3):
             for active_idx, w in enumerate(group):
                 start_t = w["start"]
                 end_t = group[active_idx + 1]["start"] if active_idx + 1 < len(group) else w["end"]
                 if end_t <= start_t:
-                    end_t = start_t + 0.10
+                    end_t = start_t + 0.09
 
                 parts = []
                 for j, token in enumerate(group):
                     safe = token["text"].replace("{", "").replace("}", "").replace("\\", "").upper()
                     if j == active_idx:
-                        parts.append(f"{{\\c{accent_bgr}\\fscx110\\fscy110}}{safe}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
+                        parts.append(f"{{\\c{accent_bgr}\\fscx112\\fscy112}}{safe}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
                     else:
                         parts.append(safe)
                 lines.append(
@@ -1247,6 +1264,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     ass_path.write_text("".join(lines), encoding="utf-8")
 
+
+# ---------------- Callbacks ----------------
 
 def notify_worker(job_id: str, status: str, artifact_url: str | None = None, error_message: str | None = None) -> None:
     worker_url = os.getenv("WORKER_URL", "").rstrip("/")
@@ -1270,15 +1289,15 @@ def notify_worker(job_id: str, status: str, artifact_url: str | None = None, err
         print(f"[worker] Callback warning: {exc}")
 
 
-def send_telegram_video(mp4_path: Path, script: dict[str, Any], run_url: str) -> None:
+def send_telegram_video(mp4_path: Path, script: dict[str, Any], run_url: str, voice_engine: str) -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not (token and chat_id):
-        print("[telegram] Bot credentials missing — skipping video preview upload.")
+        print("[telegram] Bot credentials missing — skipping preview upload.")
         return
 
     caption = (
-        f"ZeroRepeats v3 Motion-Graphics Preview\n\n"
+        f"ZeroRepeats v4 Preview ({voice_engine} • {script.get('genome_version', 'v1.0.0')})\n\n"
         f"{script.get('title', 'Untitled Short')}\n\n"
         f"{script.get('instagram_caption', '')}\n\n"
         f"Run: {run_url}"
@@ -1297,6 +1316,8 @@ def send_telegram_video(mp4_path: Path, script: dict[str, Any], run_url: str) ->
         print(f"[telegram] Upload warning ({res.status_code}): {res.text[:300]}")
 
 
+# ---------------- Main Render Pipeline ----------------
+
 def render_pipeline() -> int:
     job_id = ""
     run_url = os.getenv("GITHUB_RUN_URL", "").strip() or None
@@ -1306,34 +1327,61 @@ def render_pipeline() -> int:
         vdir = script.get("visual_direction") or {}
         accent = sanitize_hex(vdir.get("accent_hex"))
         rgb = list(hex_to_rgb(accent))
-        voice = VOICE_MAP.get(vdir.get("voice_style", ""), "en-US-AndrewNeural")
-        pace = PACE_CONFIG.get(vdir.get("pacing", ""), PACE_CONFIG["punchy"])
         pillar = script.get("topic_pillar", "ai-workflow")
-        dm_keyword = script.get("dm_keyword", "STACK")
+        dm_keyword = (script.get("dm_keyword") or "STACK").upper()
+        tts_rate = str(vdir.get("tts_rate") or "+12%")
+        pad_sec = float(vdir.get("scene_pad_sec") or 0.10)
+        caption_style = str(vdir.get("caption_style") or "pop_center")
+        music_mood = str(vdir.get("music_mood") or "cyber_dark")
+        edge_voice = str(vdir.get("edge_voice") or EDGE_VOICE_MAP.get(vdir.get("voice_style", ""), "en-US-AndrewMultilingualNeural"))
 
-        print(f"[render] Job={job_id} | Slug={slug} | Scenes={len(scenes)} | Accent={accent} | Voice={voice}")
+        el_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+        el_voice_id = resolve_elevenlabs_voice_id(el_key) if el_key else None
+        use_elevenlabs = bool(el_key and el_voice_id)
+        voice_engine = "ElevenLabs" if use_elevenlabs else "Edge-TTS"
+
+        print(
+            f"[render] Job={job_id} | Slug={slug} | Beats={len(scenes)} | Accent={accent} "
+            f"| Voice={voice_engine} | CaptionStyle={caption_style}"
+        )
 
         if WORK_DIR.exists():
             shutil.rmtree(WORK_DIR)
         WORK_DIR.mkdir(parents=True, exist_ok=True)
         DIST_DIR.mkdir(parents=True, exist_ok=True)
 
-        # 1. Pre-synthesize TTS audio + envelopes
+        # 1. Synthesize neural voiceover for every beat + extract amplitude envelopes
         scene_meta: list[dict[str, Any]] = []
         total_video_dur = 0.0
-        for idx, scene in enumerate(scenes):
-            narration = (scene.get("narration") or scene.get("headline") or "").strip()
-            audio_path = WORK_DIR / f"audio_{idx:02d}.mp3"
-            words = asyncio.run(synthesize_scene(narration, audio_path, voice, pace["rate"]))
-            raw_dur = probe_duration(audio_path)
-            if not words:
-                words = fallback_word_timings(narration, raw_dur)
 
-            clip_frames = max(FPS, int(round((raw_dur + pace["pad"]) * FPS)))
+        for idx, scene in enumerate(scenes):
+            display_nar = (scene.get("narration") or scene.get("headline") or "").strip()
+            tts_nar = (scene.get("tts_narration") or normalize_for_tts(display_nar)).strip()
+            audio_path = WORK_DIR / f"audio_{idx:02d}.mp3"
+
+            tts_words: list[dict[str, Any]] = []
+            if use_elevenlabs and el_voice_id:
+                try:
+                    tts_words = synthesize_elevenlabs(tts_nar, audio_path, el_key, el_voice_id)
+                except Exception as exc:
+                    print(f"[tts] ElevenLabs failed on beat {idx + 1} ({exc}) — falling back to Edge-TTS")
+                    use_elevenlabs = False
+                    voice_engine = "Edge-TTS"
+                    tts_words = asyncio.run(synthesize_edge(tts_nar, audio_path, edge_voice, tts_rate))
+            else:
+                tts_words = asyncio.run(synthesize_edge(tts_nar, audio_path, edge_voice, tts_rate))
+
+            raw_dur = probe_duration(audio_path)
+            words = map_timings_to_display_words(display_nar, tts_words, raw_dur)
+            clip_frames = max(int(FPS * 0.9), int(round((raw_dur + pad_sec) * FPS)))
             clip_dur = clip_frames / float(FPS)
             envelope = extract_audio_envelope(audio_path, clip_frames)
+            mod, payload = normalize_scene_module(scene, idx, len(scenes), dm_keyword)
+
             scene_meta.append({
                 "scene": scene,
+                "module": mod,
+                "payload": payload,
                 "audio_path": audio_path,
                 "words": words,
                 "clip_frames": clip_frames,
@@ -1342,21 +1390,22 @@ def render_pipeline() -> int:
             })
             total_video_dur += clip_dur
 
-        print(f"[render] Synthesized {len(scene_meta)} scenes ({total_video_dur:.1f}s total). Rendering v3 motion graphics...")
+        print(f"[render] Synthesized {len(scene_meta)} beats ({total_video_dur:.1f}s total) via {voice_engine}.")
 
-        # 2. Render each scene in its OWN isolated Chromium page (prevents JS scope collisions)
+        # 2. Fetch real media + render each beat in an isolated Chromium page
         clip_paths: list[Path] = []
         scene_word_lists: list[list[dict[str, Any]]] = []
         cut_times: list[float] = []
-        beat_times: list[float] = []
         cursor_sec = 0.0
-        prev_mod = ""
+        flux_used = 0
 
         with sync_playwright() as p:
             browser = p.chromium.launch()
 
             for idx, meta in enumerate(scene_meta):
                 scene = meta["scene"]
+                mod = meta["module"]
+                payload = meta["payload"]
                 clip_frames = meta["clip_frames"]
                 clip_dur = meta["clip_dur"]
                 envelope = meta["envelope"]
@@ -1364,24 +1413,38 @@ def render_pipeline() -> int:
                 if idx > 0:
                     cut_times.append(cursor_sec)
 
-                mod = choose_visual_module(scene, idx, len(scenes), prev_mod)
-                prev_mod = mod
-
-                bullets = [str(x).strip() for x in (scene.get("bullets") or []) if str(x).strip()]
-                for bi in range(min(2, len(bullets))):
-                    beat_times.append(cursor_sec + max(0.45, (0.20 + bi * 0.34) * clip_dur))
-
-                # Keep word timings strictly inside this scene's time slice
+                # Keep caption timings strictly locked inside this beat
                 scene_words = []
                 for w in meta["words"]:
                     scene_words.append({
                         "text": w["text"],
-                        "start": cursor_sec + min(w["start"], clip_dur - 0.06),
-                        "end": cursor_sec + min(w["end"], clip_dur - 0.02),
+                        "start": cursor_sec + min(w["start"], clip_dur - 0.05),
+                        "end": cursor_sec + min(w["end"], clip_dur - 0.01),
                     })
                 scene_word_lists.append(scene_words)
 
-                num_prefix, num_val, num_suffix = extract_number_parts(scene.get("highlight_metric") or "")
+                # Acquire real media tailored to the module (with $0 fallbacks)
+                broll_mp4: Path | None = None
+                art_uri: str | None = None
+                receipt_uri: str | None = None
+
+                if mod == "broll_focus":
+                    query = str(payload.get("pexels_query") or payload.get("query") or scene.get("headline") or "dark tech coding")
+                    broll_mp4 = fetch_pixabay_broll(query, WORK_DIR / f"broll_{idx:02d}.mp4", idx)
+                    if not broll_mp4 and flux_used < 2:
+                        art_uri = fetch_cloudflare_flux_art(f"{query}, dark tech cinematic scene", WORK_DIR / f"art_{idx:02d}.jpg")
+                        if art_uri:
+                            flux_used += 1
+                elif mod == "ai_art" and flux_used < 3:
+                    prompt = str(payload.get("image_prompt") or scene.get("headline") or "futuristic dark server room")
+                    art_uri = fetch_cloudflare_flux_art(prompt, WORK_DIR / f"art_{idx:02d}.jpg")
+                    if art_uri:
+                        flux_used += 1
+                elif mod == "source_receipt":
+                    receipt_uri = capture_source_receipt(browser, str(payload.get("source_url") or ""))
+
+                has_num, num_prefix, num_val, num_suffix, num_is_float = extract_stat_number(str(payload.get("number") or ""))
+
                 cfg = {
                     "idx": idx,
                     "total": len(scenes),
@@ -1389,41 +1452,64 @@ def render_pipeline() -> int:
                     "accent": accent,
                     "rgb": rgb,
                     "module": mod,
+                    "payload": payload,
                     "headline": scene.get("headline") or "",
                     "metric": scene.get("highlight_metric") or "",
-                    "bullets": bullets,
+                    "bullets": [str(x).strip() for x in (scene.get("bullets") or []) if str(x).strip()],
                     "dm_keyword": dm_keyword,
-                    "num_prefix": num_prefix.strip(),
+                    "transparent_bg": bool(broll_mp4),
+                    "art_img": art_uri,
+                    "receipt_img": receipt_uri,
+                    "has_num": has_num,
+                    "num_prefix": num_prefix,
                     "num_val": num_val,
-                    "num_suffix": num_suffix.strip()[:16],
+                    "num_suffix": num_suffix,
+                    "num_is_float": num_is_float,
                 }
 
                 page = browser.new_page(viewport={"width": 1080, "height": 1920}, device_scale_factor=1)
                 cdp = page.context.new_cdp_session(page)
-                page.set_content(build_v3_scene_html(cfg), wait_until="load")
+                page.set_content(build_v4_scene_html(cfg), wait_until="load")
 
-                mounted_idx = page.evaluate("window.__SCENE_IDX")
-                if mounted_idx != idx:
-                    raise RuntimeError(f"Scene {idx} failed to mount cleanly (got {mounted_idx})")
+                if page.evaluate("window.__SCENE_IDX") != idx:
+                    raise RuntimeError(f"Beat {idx} failed to mount cleanly")
 
                 clip_path = WORK_DIR / f"clip_{idx:02d}.mp4"
                 ff_log = WORK_DIR / f"ffmpeg_{idx:02d}.log"
+
+                if broll_mp4:
+                    ff_cmd = [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-stream_loop", "-1", "-i", str(broll_mp4),
+                        "-f", "image2pipe", "-vcodec", "png", "-framerate", str(FPS), "-i", "pipe:0",
+                        "-i", str(meta["audio_path"]),
+                        "-filter_complex",
+                        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                        f"eq=brightness=-0.16:contrast=1.14:saturation=0.84,fps={FPS},format=rgba[bg];"
+                        f"[bg][1:v]overlay=0:0:shortest=1,format=yuv420p[vout]",
+                        "-map", "[vout]", "-map", "2:a",
+                        "-af", f"apad=pad_dur={pad_sec}",
+                        "-t", f"{clip_dur:.3f}",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                        str(clip_path),
+                    ]
+                    shot_params = {"format": "png", "omitBackground": True}
+                else:
+                    ff_cmd = [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(FPS), "-i", "pipe:0",
+                        "-i", str(meta["audio_path"]),
+                        "-af", f"apad=pad_dur={pad_sec}",
+                        "-t", f"{clip_dur:.3f}",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                        str(clip_path),
+                    ]
+                    shot_params = {"format": "jpeg", "quality": 84}
+
                 with ff_log.open("wb") as log_f:
-                    proc = subprocess.Popen(
-                        [
-                            "ffmpeg", "-y", "-loglevel", "error",
-                            "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(FPS), "-i", "pipe:0",
-                            "-i", str(meta["audio_path"]),
-                            "-af", f"apad=pad_dur={pace['pad']}",
-                            "-t", f"{clip_dur:.3f}",
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
-                            str(clip_path),
-                        ],
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=log_f,
-                    )
+                    proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log_f)
                     assert proc.stdin is not None
                     for f in range(clip_frames):
                         t = f / float(FPS)
@@ -1432,30 +1518,30 @@ def render_pipeline() -> int:
                             "([t, d, a, gp]) => window.renderFrame(t, d, a, gp)",
                             [t, clip_dur, envelope[f], gprog],
                         )
-                        shot = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 82})
+                        shot = cdp.send("Page.captureScreenshot", shot_params)
                         proc.stdin.write(base64.b64decode(shot["data"]))
 
                     proc.stdin.close()
                     ret = proc.wait()
 
                 page.close()
-
                 if ret != 0:
                     err_txt = ff_log.read_text(encoding="utf-8", errors="ignore")
-                    raise RuntimeError(f"Scene {idx} FFmpeg failed:\n{err_txt[-1000:]}")
+                    raise RuntimeError(f"Beat {idx} FFmpeg failed:\n{err_txt[-1000:]}")
 
-                print(f"[render] Scene {idx + 1}/{len(scenes)} [{mod}] rendered ({clip_frames} frames)")
+                media_note = "broll" if broll_mp4 else ("flux" if art_uri else ("receipt" if receipt_uri else "vector"))
+                print(f"[render] Beat {idx + 1}/{len(scenes)} [{mod}:{media_note}] rendered ({clip_frames}f)")
                 clip_paths.append(clip_path)
                 cursor_sec += clip_dur
 
             browser.close()
 
-        # 3. Synthesize soundtrack + burn zero-clip captions + master audio
+        # 3. Synthesize mood-matched soundtrack + sidechain-ducked audio mix + zero-clip captions
         soundtrack_wav = WORK_DIR / "soundtrack.wav"
-        generate_soundtrack_wav(cursor_sec, cut_times, beat_times, soundtrack_wav)
+        generate_soundtrack_wav(cursor_sec, cut_times, music_mood, soundtrack_wav)
 
         ass_path = WORK_DIR / "captions.ass"
-        write_ass_subtitles(scene_word_lists, accent, ass_path)
+        write_ass_subtitles(scene_word_lists, accent, caption_style, ass_path)
 
         concat_inputs: list[str] = []
         filter_streams = []
@@ -1468,9 +1554,10 @@ def render_pipeline() -> int:
         filter_complex = (
             f"{''.join(filter_streams)}concat=n={len(clip_paths)}:v=1:a=1[vcat][acat];"
             f"[vcat]subtitles=captions.ass[vout];"
-            f"[acat]loudnorm=I=-14:TP=-1.5:LRA=11[vvoice];"
-            f"[{sfx_idx}:a]aresample=44100,aformat=channel_layouts=stereo[bg];"
-            f"[vvoice][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+            f"[acat]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,asplit=2[voice_main][voice_sc];"
+            f"[{sfx_idx}:a]aresample=44100,aformat=channel_layouts=stereo[bg_raw];"
+            f"[bg_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=15:release=220:makeup=1[bg_duck];"
+            f"[voice_main][bg_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
         )
 
         final_mp4 = DIST_DIR / f"{slug}.mp4"
@@ -1492,7 +1579,7 @@ def render_pipeline() -> int:
         size_mb = final_mp4.stat().st_size / (1024 * 1024)
         print(f"[render] Exported {final_mp4} ({size_mb:.2f} MB, {cursor_sec:.1f}s)")
 
-        send_telegram_video(final_mp4, script, run_url or "")
+        send_telegram_video(final_mp4, script, run_url or "", voice_engine)
         notify_worker(job_id, status="review", artifact_url=run_url)
         return 0
 
