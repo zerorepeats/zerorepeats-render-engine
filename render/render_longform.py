@@ -805,33 +805,42 @@ def mix_sfx_into_wav(base_wav: Path, cues: list[tuple[Path, int, float]], out_wa
 
 
 def encode_animated_beat(stage_pngs: list[Path], wav_path: Path, dur_s: float, out_mp4: Path, mod: str, motion_style: str = "staged_xfade") -> None:
-    """Encode 2-3 progressive-reveal PNG stages with smooth FFmpeg xfade transitions."""
+    """Encode 2-3 progressive-reveal PNG stages with pinned fade transitions + gentle Ken Burns on hero/stat/broll."""
     if motion_style == "still_fade" or len(stage_pngs) < 2 or dur_s < 4.0:
         encode_segment(stage_pngs[-1], wav_path, dur_s, out_mp4, is_chapter_card=False)
         return
 
+    # Pure fade keeps topbar, chapter pill, and bottom progress bar pinned (zero slideup drag)
     xf = 0.22
-    if mod == "network_flow":
-        trans = "smoothleft"
-    elif mod in ("bullet_board", "comparison_split"):
-        trans = "slideup"
-    else:
-        trans = "fade"
+    trans = "fade"
+    kb_zoom = mod in ("hero_title", "broll_focus", "stat_callout")
+
+    def _stage_input_and_filter(idx: int, png: Path, seg_dur: float, z0: float, z1: float) -> tuple[list[str], str]:
+        if kb_zoom:
+            frames = max(1, int(round(seg_dur * 30)))
+            dz = max(0.0, z1 - z0)
+            inp = ["-i", str(png)]
+            flt = (
+                f"[{idx}:v]scale=2112:1188,"
+                f"zoompan=z='{z0:.4f}+{dz:.4f}*on/{frames}':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={frames}:s=1920x1080:fps=30,setsar=1,format=yuv420p,settb=AVTB[v{idx}]"
+            )
+            return inp, flt
+        inp = ["-loop", "1", "-framerate", "30", "-t", f"{seg_dur:.3f}", "-i", str(png)]
+        flt = f"[{idx}:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v{idx}]"
+        return inp, flt
 
     if len(stage_pngs) >= 3 and dur_s >= 5.5:
         d0 = round(dur_s * 0.26, 3)
         d1 = round(dur_s * 0.34, 3)
         d2 = round(dur_s - d0 - d1, 3)
-        inputs = [
-            "-loop", "1", "-framerate", "30", "-t", f"{d0:.3f}", "-i", str(stage_pngs[0]),
-            "-loop", "1", "-framerate", "30", "-t", f"{d1 + xf:.3f}", "-i", str(stage_pngs[1]),
-            "-loop", "1", "-framerate", "30", "-t", f"{d2 + xf:.3f}", "-i", str(stage_pngs[2]),
-            "-i", str(wav_path),
-        ]
+        i0, f0 = _stage_input_and_filter(0, stage_pngs[0], d0, 1.000, 1.015)
+        i1, f1 = _stage_input_and_filter(1, stage_pngs[1], d1 + xf, 1.015, 1.030)
+        i2, f2 = _stage_input_and_filter(2, stage_pngs[2], d2 + xf, 1.030, 1.045)
+        inputs = [*i0, *i1, *i2, "-i", str(wav_path)]
         fc = (
-            f"[0:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v0];"
-            f"[1:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v1];"
-            f"[2:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v2];"
+            f"{f0};{f1};{f2};"
             f"[v0][v1]xfade=transition={trans}:duration={xf:.2f}:offset={max(0.2, d0 - xf):.3f}[vx1];"
             f"[vx1][v2]xfade=transition={trans}:duration={xf:.2f}:offset={max(0.4, d0 + d1 - xf):.3f}[vout]"
         )
@@ -839,14 +848,11 @@ def encode_animated_beat(stage_pngs: list[Path], wav_path: Path, dur_s: float, o
     else:
         d0 = round(dur_s * 0.38, 3)
         d1 = round(dur_s - d0, 3)
-        inputs = [
-            "-loop", "1", "-framerate", "30", "-t", f"{d0:.3f}", "-i", str(stage_pngs[0]),
-            "-loop", "1", "-framerate", "30", "-t", f"{d1 + xf:.3f}", "-i", str(stage_pngs[-1]),
-            "-i", str(wav_path),
-        ]
+        i0, f0 = _stage_input_and_filter(0, stage_pngs[0], d0, 1.000, 1.020)
+        i1, f1 = _stage_input_and_filter(1, stage_pngs[-1], d1 + xf, 1.020, 1.042)
+        inputs = [*i0, *i1, "-i", str(wav_path)]
         fc = (
-            f"[0:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v0];"
-            f"[1:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v1];"
+            f"{f0};{f1};"
             f"[v0][v1]xfade=transition={trans}:duration={xf:.2f}:offset={max(0.2, d0 - xf):.3f}[vout]"
         )
         amap = "2:a"
@@ -1226,7 +1232,7 @@ def render_main() -> int:
         cues: list[tuple[Path, int, float]] = []
         if x["kind"] == "chapter_card":
             if sfx_density != "off":
-                cues.append((sfx_pack["whoosh"], 40, 0.50 if sfx_density != "low" else 0.30))
+                cues.append((sfx_pack["whoosh"], 40, 0.60 if sfx_density != "low" else 0.36))
         else:
             beat = x["beat"]
             append_srt_cues(srt_cues, str(beat.get("narration") or ""), cursor + x["lead_s"], x["speech_dur"])
@@ -1239,10 +1245,10 @@ def render_main() -> int:
                         cues.append((sfx_pack["key_blip"], d0_ms, 0.26))
                 elif mod == "stat_callout":
                     cues.append((sfx_pack["pop"], 110, 0.36))
-                elif beat.get("aside_badge"):
-                    cues.append((sfx_pack["sting"], d0_ms, 0.34))
                 elif sfx_density == "high":
                     cues.append((sfx_pack["pop"], d0_ms, 0.20))
+                if beat.get("aside_badge"):
+                    cues.append((sfx_pack["sting"], d0_ms, 0.46))
 
         sfx_wav = WORK_DIR / f"seg_{idx:03d}_sfx.wav"
         mix_sfx_into_wav(x["wav"], cues, sfx_wav)

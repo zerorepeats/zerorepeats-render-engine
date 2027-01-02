@@ -52,13 +52,13 @@ TTS_FIXES: list[tuple[str, str, int]] = [
     (r"\bCORS\b", "cores", 0),
     (r"\bCI/CD\b", "C-I-C-D", 0),
     (r"\bSaaS\b", "sass", 0),
-    (r"\bSDKs\b", "S-D-K-s", 0),
+    (r"\bSDKs\b", "S D Ks", 0),
     (r"\bSDK\b", "S-D-K", 0),
-    (r"\bUIs\b", "U-I-s", 0),
+    (r"\bUIs\b", "U Is", 0),
     (r"\bUI\b", "U-I", 0),
-    (r"\bURLs\b", "U-R-L-s", 0),
+    (r"\bURLs\b", "U R Ls", 0),
     (r"\bURL\b", "U-R-L", 0),
-    (r"\bLLMs\b", "L-L-M-s", 0),
+    (r"\bLLMs\b", "L L Ms", 0),
     (r"\bLLM\b", "L-L-M", 0),
     (r"\bSQLite\b", "sequel-lite", re.IGNORECASE),
     (r"\bPostgreSQL\b", "postgres-Q-L", re.IGNORECASE),
@@ -83,11 +83,33 @@ def esc(v: Any) -> str:
 
 
 def normalize_for_tts_v2(text: str) -> str:
-    out = re.sub(r"[*_`]+", "", str(text or ""))
+    out = re.sub(r"https?://", "", str(text or ""), flags=re.IGNORECASE)
+    out = re.sub(r"[*_`]+", "", out)
     out = re.sub(r"^\s*hook\s*[&:-]\s*", "", out, flags=re.IGNORECASE)
     for pat, repl, flags in TTS_FIXES:
         out = re.sub(pat, repl, out, flags=flags)
     return re.sub(r"\s{2,}", " ", out).strip()
+
+
+_STOP_END_WORDS = {
+    "a", "an", "the", "and", "or", "but", "to", "of", "in", "on",
+    "for", "with", "that", "as", "by", "at", "is", "are", "into", "from",
+}
+
+
+def _clip_words(text: str, limit: int = 74) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= limit:
+        return s
+    clause = re.split(r"[,;—–]", s, maxsplit=1)[0].strip()
+    if 24 <= len(clause) <= limit:
+        return clause
+    cut = s[:limit].rsplit(" ", 1)[0].strip(" ,;:-—–.")
+    words = cut.split()
+    while len(words) > 3 and words[-1].lower() in _STOP_END_WORDS:
+        words.pop()
+    out = " ".join(words).strip(" ,;:-—–.")
+    return f"{out}…" if out else s[:limit].strip()
 
 
 def _as_str_list(val: Any, limit: int = 5) -> list[str]:
@@ -128,7 +150,7 @@ def normalize_beat(beat: dict[str, Any], ch_title: str) -> tuple[str, dict[str, 
             nar = str(beat.get("narration") or "").strip()
             chunks = [s.strip() for s in re.split(r"(?<=[.!?])\s+", nar) if s.strip()]
             if chunks:
-                p["items"] = [c[:78] for c in chunks[:3]]
+                p["items"] = [_clip_words(c, 74) for c in chunks[:3]]
                 p["heading"] = head
                 return "bullet_board", p, head
 
@@ -147,7 +169,7 @@ def normalize_beat(beat: dict[str, Any], ch_title: str) -> tuple[str, dict[str, 
         if not norm_nodes:
             nar = str(beat.get("narration") or "").strip()
             chunks = [s.strip() for s in re.split(r"(?<=[.!?])\s+", nar) if s.strip()]
-            p["items"] = [c[:78] for c in chunks[:3]] or [head]
+            p["items"] = [_clip_words(c, 74) for c in chunks[:3]] or [head]
             p["heading"] = head
             return "bullet_board", p, head
 
@@ -166,7 +188,7 @@ def normalize_beat(beat: dict[str, Any], ch_title: str) -> tuple[str, dict[str, 
         items = _as_str_list(p.get("items") or p.get("bullets") or p.get("points") or p.get("lines"), 5)
         if not items:
             nar = str(beat.get("narration") or "").strip()
-            items = [s.strip()[:78] for s in re.split(r"(?<=[.!?])\s+", nar) if s.strip()][:3] or [head]
+            items = [_clip_words(s, 74) for s in re.split(r"(?<=[.!?])\s+", nar) if s.strip()][:3] or [head]
         p["items"] = items
 
     elif mod == "code_xray":
@@ -305,6 +327,7 @@ def build_stage_shell(
   pre {{
     padding: 36px 42px; font-family: "Liberation Mono", "DejaVu Sans Mono", monospace;
     font-size: 30px; line-height: 1.52; color: #e2e8f0; white-space: pre-wrap; word-break: break-word;
+    min-height: 420px;
   }}
   .split {{ display: grid; grid-template-columns: 1fr 1fr; gap: 38px; margin-top: 12px; }}
   .split h3 {{ font-size: 34px; font-weight: 800; margin-bottom: 20px; color: {accent}; }}
@@ -354,12 +377,16 @@ def render_beat_stage_html(
 
     if mod == "hero_title":
         hl = str(p.get("headline") or head)
+        sub_raw = str(p.get("subline") or "").strip()
+        if not sub_raw:
+            nar_first = re.split(r"(?<=[.!?])\s+", str(beat.get("narration") or "").strip())[0]
+            sub_raw = _clip_words(nar_first, 76) if nar_first else ""
         fs = _font_scale(hl, 84, ((38, 72), (56, 62)))
         sub_cls = " dim" if stage == 0 else ""
         inner = (
             f'<div class="kicker">{esc(p.get("kicker") or clean_chapter_title(ch_title))}</div>'
             f'<div class="big-title" style="font-size:{fs}px;">{esc(hl)}</div>'
-            f'<div class="subline{sub_cls}">{esc(p.get("subline") or "")}</div>'
+            f'<div class="subline{sub_cls}">{esc(sub_raw)}</div>'
         )
     elif mod == "source_receipt":
         url = str(p.get("source_url") or "")
@@ -371,7 +398,7 @@ def render_beat_stage_html(
             f'<div class="card{" hot" if stage == 2 else ""}"><div class="accent-bar"></div>'
             f'<div class="kicker">SOURCE &bull; {esc(p.get("source_name") or domain)}</div>'
             f'<div class="big-title" style="font-size:{fs}px;">&ldquo;{esc(q)}&rdquo;</div>'
-            f'<div class="subline{url_cls}" style="font-size:25px;font-family:\'Liberation Mono\',monospace;color:#94a3b8;">{esc(url[:96])}</div>'
+            f'<div class="subline{url_cls}" style="font-size:27px;font-family:\'Liberation Mono\',monospace;color:#cbd5e1;">{esc(url[:96])}</div>'
             f'</div>'
         )
     elif mod == "stat_callout":
@@ -399,9 +426,9 @@ def render_beat_stage_html(
         cmd = p["command"]
         out = p["output_lines"]
         if stage == 0:
-            block = f"$ {cmd}"
+            block = f"$ {cmd} ▌"
         elif stage == 1:
-            block = f"$ {cmd}\n\n" + "\n".join(out[: max(1, len(out) // 2)])
+            block = f"$ {cmd}\n\n" + "\n".join(out[: max(1, len(out) // 2)]) + " ▌"
         else:
             block = f"$ {cmd}\n\n" + "\n".join(out)
         inner = (
@@ -474,7 +501,7 @@ def render_clean_thumbnail_html(variant: dict[str, Any], palette_name: str, arch
     hl_fs = _font_scale(headline, 118, ((16, 102), (24, 88), (34, 74)))
     top_brand = (
         '<div style="position:absolute;top:28px;left:42px;display:flex;align-items:center;gap:10px;'
-        'font-size:20px;font-weight:900;letter-spacing:0.12em;color:rgba(248,250,252,0.82);">'
+        'font-size:22px;font-weight:900;letter-spacing:0.12em;color:rgba(248,250,252,0.92);">'
         f'<span style="width:12px;height:12px;border-radius:50%;background:{pri};box-shadow:0 0 14px {pri};"></span>ZEROREPEATS</div>'
     )
     # Bottom-right (right: 0..180px, bottom: 0..110px) is intentionally left empty for YouTube duration badge.
@@ -504,22 +531,23 @@ def render_clean_thumbnail_html(variant: dict[str, Any], palette_name: str, arch
 
     if archetype == "split_compare":
         left_lbl, right_lbl = (p.strip() for p in visual_cue.split("|", 1)) if "|" in visual_cue else ("OLD", "NEW")
+        l_sub, r_sub = (s.strip() for s in subtext.split("|", 1)) if "|" in subtext else ("", subtext)
         return f"""<!doctype html><html><head><meta charset="utf-8"><style>{base_css}
           body {{ background: linear-gradient(108deg, #2a0d16 0%, #2a0d16 49%, {bg} 51%, #08272e 100%); }}
-          .hl {{ position:absolute; top:92px; left:60px; right:60px; text-align:center; font-size:{min(hl_fs, 96)}px; font-weight:900;
+          .hl {{ position:absolute; top:86px; left:60px; right:60px; text-align:center; font-size:{min(hl_fs, 96)}px; font-weight:900;
                  line-height:1.02; text-transform:uppercase; text-shadow:0 10px 34px rgba(0,0,0,0.92); -webkit-text-stroke: 2px #050811; }}
-          .grid {{ position:absolute; top:275px; left:68px; right:68px; bottom:128px; display:grid; grid-template-columns:1fr 1fr; gap:44px; }}
+          .grid {{ position:absolute; top:270px; left:68px; right:68px; bottom:128px; display:grid; grid-template-columns:1fr 1fr; gap:44px; }}
           .box {{ border-radius:26px; padding:42px; display:flex; flex-direction:column; justify-content:center; align-items:center; text-align:center;
                   background:rgba(9,14,26,0.78); box-shadow:0 20px 55px rgba(0,0,0,0.5); }}
           .lbl {{ font-size:66px; font-weight:900; letter-spacing:0.04em; text-transform:uppercase; }}
-          .vs {{ position:absolute; left:50%; top:435px; transform:translate(-50%,-50%); width:92px; height:92px; border-radius:50%;
+          .vs {{ position:absolute; left:50%; top:432px; transform:translate(-50%,-50%); width:92px; height:92px; border-radius:50%;
                  background:{sec}; color:#050811; display:flex; align-items:center; justify-content:center; font-size:36px; font-weight:900; box-shadow:0 10px 30px rgba(0,0,0,0.6); }}
-          .sub {{ margin-top:16px; font-size:30px; font-weight:700; color:#e2e8f0; }}
+          .sub {{ margin-top:18px; font-size:34px; font-weight:700; color:#e2e8f0; line-height:1.2; }}
         </style></head><body>{top_brand}
           <div class="hl">{esc(headline)}</div>
           <div class="grid">
-            <div class="box" style="border:4px solid #f43f5e;"><div class="lbl" style="color:#fb7185;">{esc(left_lbl[:16])}</div></div>
-            <div class="box" style="border:4px solid {pri};"><div class="lbl" style="color:{pri};">{esc(right_lbl[:16])}</div>{f'<div class="sub">{esc(subtext)}</div>' if subtext else ''}</div>
+            <div class="box" style="border:4px solid #f43f5e;"><div class="lbl" style="color:#fb7185;">{esc(left_lbl[:16])}</div>{f'<div class="sub">{esc(l_sub[:28])}</div>' if l_sub else ''}</div>
+            <div class="box" style="border:4px solid {pri};"><div class="lbl" style="color:{pri};">{esc(right_lbl[:16])}</div>{f'<div class="sub">{esc(r_sub[:28])}</div>' if r_sub else ''}</div>
           </div>
           <div class="vs">VS</div>
         </body></html>"""
