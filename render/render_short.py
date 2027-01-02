@@ -11,6 +11,11 @@ import subprocess
 import sys
 import wave
 from pathlib import Path
+_RENDER_DIR = Path(__file__).resolve().parent
+if str(_RENDER_DIR) not in sys.path:
+    sys.path.insert(0, str(_RENDER_DIR))
+import audio_engine
+import visual_engine
 from typing import Any
 
 import edge_tts
@@ -73,33 +78,8 @@ PRONUNCIATION_RULES: list[tuple[str, Any, int]] = [
 
 
 def normalize_for_tts(text: str) -> str:
-    out = text
-    # Modern dev/AI TTS pronunciation fixes
-    modern_rules = [
-        (r"\bpytest\b", "pie-test", re.IGNORECASE),
-        (r"\bmypy\b", "my-pie", re.IGNORECASE),
-        (r"\bPydantic\b", "pie-dantic", re.IGNORECASE),
-        (r"\bGraphQL\b", "graph-Q-L", re.IGNORECASE),
-        (r"\bOAuth\b", "oh-auth", re.IGNORECASE),
-        (r"\bCORS\b", "cores", 0),  # Pronounced like "cores"
-        (r"\bCI/CD\b", "C-I-C-D", 0),
-        (r"\bSaaS\b", "sass", 0),
-        (r"\bAPI\b", "A-P-I", 0),
-        (r"\bLLM\b", "L-L-M", 0),
-        (r"\bSQLite\b", "sequel-lite", re.IGNORECASE),
-        (r"\bPostgreSQL\b", "postgres-Q-L", re.IGNORECASE),
-        (r"\bFastAPI\b", "fast-A-P-I", re.IGNORECASE),
-        (r"\bRAG\b", "rag", 0),
-        (r"\bLoRA\b", "lora", 0),  # Pronounced "lora"
-        (r"\bvLLM\b", "V-L-L-M", 0),
-        (r"\bCUDA\b", "cuda", 0),
-        (r"\bGB/s\b", "gigabytes per second", 0),
-        (r"(?:(?<=\d)|\b)k/mo\b", "kay per month", 0),
-    ]
-    
-    for pattern, repl, flags in modern_rules:
-        out = re.sub(pattern, repl, out, flags=flags)
-    
+    out = visual_engine.normalize_for_tts_v2(text)
+
     # Apply original pronunciation rules
     for pattern, repl, flags in PRONUNCIATION_RULES:
         out = re.sub(pattern, repl, out, flags=flags)
@@ -307,15 +287,37 @@ async def _synthesize_edge_once(text: str, out_mp3: Path, voice: str, rate: str)
     return words
 
 
+FALLBACK_EDGE_VOICES = (
+    "en-US-AndrewNeural",
+    "en-US-BrianNeural",
+    "en-US-AriaNeural",
+    "en-GB-RyanNeural",
+    "en-US-ChristopherNeural",
+)
+
+
 async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> list[dict[str, Any]]:
-    for attempt in range(4):
-        try:
-            return await _synthesize_edge_once(text, out_mp3, voice, rate)
-        except Exception as exc:
-            if attempt == 3:
-                raise RuntimeError(f"edge-tts failed after 4 tries: {exc}") from exc
-            await asyncio.sleep(1.5 * (attempt + 1))
-    raise RuntimeError("edge-tts failed unexpectedly")
+    voices = [voice]
+    for v in FALLBACK_EDGE_VOICES:
+        if v not in voices:
+            voices.append(v)
+    last_exc: Exception | None = None
+    for v_idx, candidate_voice in enumerate(voices):
+        for attempt in range(2):
+            try:
+                words = await _synthesize_edge_once(text, out_mp3, candidate_voice, rate)
+                if v_idx > 0:
+                    print(f"[render] TTS recovered using fallback voice={candidate_voice}")
+                return words
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                is_1006 = "1006" in msg or "turn.start" in msg
+                wait_s = (6.0 * (attempt + 1)) if is_1006 else (2.0 * (attempt + 1))
+                print(f"[render] TTS voice={candidate_voice} attempt={attempt + 1} failed ({exc}); sleeping {wait_s:.1f}s")
+                if attempt == 0:
+                    await asyncio.sleep(wait_s)
+    raise RuntimeError(f"edge-tts failed across {len(voices)} voices: {last_exc}") from last_exc
 
 
 def map_timings_to_display_words(display_text: str, tts_words: list[dict[str, Any]], raw_dur: float) -> list[dict[str, Any]]:
@@ -1496,6 +1498,10 @@ def render_pipeline() -> int:
         
         # Ambient gain for audio mastering
         ambient_gain_db = float(render_profile.get("ambient_gain_db") or 0.0)
+        music_bed = str(render_profile.get("music_bed") or "").strip().lower()
+        sfx_density = str(render_profile.get("sfx_density") or "medium").strip().lower()
+        raw_mg = render_profile.get("music_gain_db")
+        music_gain_db = max(-18.0, min(-5.0, float(raw_mg if raw_mg is not None else -12.0)))
 
         el_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
         el_voice_id = (elevenlabs_voice_id or resolve_elevenlabs_voice_id(el_key)) if el_key else None
@@ -1715,7 +1721,48 @@ def render_pipeline() -> int:
 
         # 3. Synthesize mood-matched soundtrack + sidechain-ducked audio mix + zero-clip captions
         soundtrack_wav = WORK_DIR / "soundtrack.wav"
-        generate_soundtrack_wav(cursor_sec, cut_times, music_mood, soundtrack_wav)
+        bg_gain_db = ambient_gain_db
+        if music_bed in audio_engine.MUSIC_PROFILES:
+            bed_loop_wav = WORK_DIR / "music_bed_loop.wav"
+            audio_engine.generate_music_bed(bed_loop_wav, style=music_bed)
+            sfx_pack = audio_engine.generate_sfx_pack(WORK_DIR / "sfx")
+            bed_dur = max(1.0, cursor_sec + 0.5)
+            sfx_cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-stream_loop", "-1", "-t", f"{bed_dur:.3f}", "-i", str(bed_loop_wav),
+            ]
+            sfx_filters = [
+                f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_gain_db:.1f}dB[bed]"
+            ]
+            mix_labels = ["[bed]"]
+            if sfx_density != "off":
+                whoosh_vol = {"low": 0.24, "medium": 0.36, "high": 0.48}.get(sfx_density, 0.36)
+                valid_cuts = [float(t) for t in (cut_times or []) if 0.05 < float(t) < cursor_sec - 0.1][:14]
+                for c_idx, ct in enumerate(valid_cuts, start=1):
+                    delay_ms = max(0, int(round(ct * 1000)))
+                    sfx_cmd.extend(["-i", str(sfx_pack["whoosh"])])
+                    sfx_filters.append(
+                        f"[{c_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                        f"volume={whoosh_vol:.3f},adelay={delay_ms}|{delay_ms}[w{c_idx}]"
+                    )
+                    mix_labels.append(f"[w{c_idx}]")
+            if len(mix_labels) > 1:
+                sfx_filters.append(
+                    f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:"
+                    "dropout_transition=0:normalize=0,alimiter=limit=0.95[sout]"
+                )
+            else:
+                sfx_filters.append(f"{mix_labels[0]}alimiter=limit=0.95[sout]")
+            sfx_cmd.extend([
+                "-filter_complex", ";".join(sfx_filters),
+                "-map", "[sout]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                str(soundtrack_wav),
+            ])
+            run_cmd(sfx_cmd)
+            bg_gain_db = 0.0
+            print(f"[render] Using audio_engine bed={music_bed} ({music_gain_db:.1f}dB) | sfx={sfx_density}")
+        else:
+            generate_soundtrack_wav(cursor_sec, cut_times, music_mood, soundtrack_wav)
 
         ass_path = WORK_DIR / "captions.ass"
         write_ass_subtitles(scene_word_lists, accent, caption_style, ass_path)
@@ -1733,7 +1780,7 @@ def render_pipeline() -> int:
             f"[vcat]subtitles=captions.ass[vout];"
             f"[acat]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,"
             f"afade=t=in:st=0:d=0.15,afade=t=out:st={max(0.1, cursor_sec - 0.2)}:d=0.2,asplit=2[voice_main][voice_sc];"
-            f"[{sfx_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={10**(ambient_gain_db/20)}[bg_raw];"
+            f"[{sfx_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={10**(bg_gain_db/20)}[bg_raw];"
             f"[bg_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=15:release=220:makeup=1[bg_duck];"
             f"[voice_main][bg_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
         )
