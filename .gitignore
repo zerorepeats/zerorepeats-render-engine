@@ -1,2 +1,20 @@
-work/
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local outputs & artifacts
+output/
 dist/
+work/
+work_longform/
+*.mp4
+
+# Secrets & local env
+.env
+.env.*
+.dev.vars
+
+# Node / OS
+node_modules/
+.DS_Store

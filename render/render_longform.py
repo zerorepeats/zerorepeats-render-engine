@@ -411,6 +411,91 @@ def encode_segment(png_path: Path, wav_path: Path, dur_s: float, out_mp4: Path) 
     )
 
 
+def notify_worker(job_id: str, status: str, error_message: str | None = None) -> None:
+    worker_url = os.environ.get("WORKER_URL", "").rstrip("/")
+    secret = os.environ.get("INTERNAL_API_SECRET", "").strip()
+    if not (job_id and worker_url and secret):
+        return
+    try:
+        res = requests.post(
+            f"{worker_url}/webhooks/render-complete",
+            headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+            json={
+                "job_id": job_id,
+                "status": status,
+                "artifact_url": os.getenv("GITHUB_RUN_URL", "").strip() or None,
+                "error_message": error_message,
+                "auto_publish": False,
+            },
+            timeout=20,
+        )
+        print(f"[longform-render] Callback ({status}) -> HTTP {res.status_code}")
+    except Exception as exc:
+        print(f"[longform-render] Callback warning: {exc}")
+
+
+def concat_escape(path: Path) -> str:
+    """Escape single quotes for FFmpeg's single-quoted concat demuxer syntax."""
+    p = str(path.resolve())
+    if any(c in p for c in ("\n", "\r")):
+        raise RuntimeError(f"Unsupported newline in concat path: {p!r}")
+    return "file '" + p.replace("'", "'\\''") + "'"
+
+
+def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Read width/height from JPEG SOF marker without external imaging deps."""
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    i = 2
+    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > len(data):
+            break
+        seg_len = int.from_bytes(data[i : i + 2], "big")
+        if seg_len < 2:
+            break
+        if marker in sof_markers and i + 7 <= len(data):
+            h = int.from_bytes(data[i + 3 : i + 5], "big")
+            w = int.from_bytes(data[i + 5 : i + 7], "big")
+            return w, h
+        i += seg_len
+    return None
+
+
+def write_srt_file(cues: list[tuple[float, float, str]], path: Path) -> None:
+    """Write UTF-8 SRT with strictly non-decreasing timestamps and valid cue spans."""
+    lines: list[str] = []
+    prev_end_ms = 0
+    idx = 0
+    for start, end, text in cues:
+        s_ms = max(0, int(round(start * 1000)))
+        e_ms = int(round(end * 1000))
+        if e_ms <= s_ms:
+            e_ms = s_ms + 40
+        if s_ms < prev_end_ms:
+            s_ms = prev_end_ms
+            if e_ms <= s_ms:
+                e_ms = s_ms + 40
+        clean_text = str(text).encode("utf-8", errors="replace").decode("utf-8").replace("\n", " ").strip()
+        if not clean_text:
+            continue
+        idx += 1
+        lines.append(
+            f"{idx}\n{fmt_srt_ts(s_ms / 1000.0)} --> {fmt_srt_ts(e_ms / 1000.0)}\n{clean_text}\n"
+        )
+        prev_end_ms = e_ms
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
 def append_srt_cues(cues: list[tuple[float, float, str]], narration: str, start_s: float, speech_dur_s: float) -> None:
     words = narration.split()
     if not words or speech_dur_s <= 0.2:
@@ -425,7 +510,7 @@ def append_srt_cues(cues: list[tuple[float, float, str]], narration: str, start_
         cursor += slice_d
 
 
-def main() -> int:
+def render_main() -> int:
     raw = os.getenv("JOB_PAYLOAD_JSON", "").strip()
     payload = json.loads(raw) if raw and raw != "null" else {}
     job_id = str(payload.get("job_id") or os.getenv("JOB_ID_INPUT", "")).strip()
@@ -498,26 +583,32 @@ def main() -> int:
     total_dur = sum(x["dur"] for x in items)
     print(f"[longform-render] Measured raw duration: {total_dur:.1f}s ({total_dur / 60:.2f} min)")
 
-    # Guarantee 8:00+ floor cleanly if TTS spoke faster than expected
+    # Guarantee min_duration_sec floor cleanly, iterating as many passes as needed (no 1.5s/item cap).
     if total_dur < min_dur_sec and items:
-        extra_needed = min_dur_sec - total_dur
-        per_item = min(1.5, extra_needed / len(items))
-        print(f"[longform-render] Adding {per_item:.2f}s hold/item to clear {min_dur_sec:.0f}s floor...")
-        for x in items:
-            padded_wav = x["wav"].with_suffix(".pad.wav")
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", str(x["wav"]),
-                    "-af", f"apad=pad_dur={per_item:.3f}",
-                    "-t", f"{x['dur'] + per_item:.3f}",
-                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-                    str(padded_wav),
-                ],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        passes = 0
+        while total_dur < min_dur_sec and passes < 8:
+            passes += 1
+            extra_needed = min_dur_sec - total_dur
+            per_item = extra_needed / len(items)
+            print(
+                f"[longform-render] Padding pass {passes}: adding {per_item:.2f}s hold/item "
+                f"to clear {min_dur_sec:.0f}s floor..."
             )
-            x["wav"] = padded_wav
-            x["dur"] = x["dur"] + per_item
-        total_dur = sum(x["dur"] for x in items)
+            for x in items:
+                padded_wav = x["wav"].with_suffix(f".pad{passes}.wav")
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", str(x["wav"]),
+                        "-af", f"apad=pad_dur={per_item:.3f}",
+                        "-t", f"{x['dur'] + per_item:.3f}",
+                        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                        str(padded_wav),
+                    ],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                x["wav"] = padded_wav
+                x["dur"] = x["dur"] + per_item
+            total_dur = sum(x["dur"] for x in items)
         print(f"[longform-render] Padded duration: {total_dur:.1f}s ({total_dur / 60:.2f} min)")
 
     # Render PNG slides + thumbnail via Playwright (launched once)
@@ -548,10 +639,24 @@ def main() -> int:
         t_page.screenshot(path=str(thumb_png), type="png")
         browser.close()
 
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", str(thumb_png), "-q:v", "3", str(thumb_jpg)],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    # YouTube (<2 MB) and Bluesky (<1 MB) both need a 1280x720 JPEG; lower quality until <950 KB.
+    max_thumb_bytes = 950 * 1024
+    thumb_ok = False
+    for quality in (3, 5, 8, 11, 15, 20, 28):
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(thumb_png), "-q:v", str(quality), str(thumb_jpg)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        data = thumb_jpg.read_bytes()
+        dims = jpeg_dimensions(data)
+        if dims == (1280, 720) and len(data) < max_thumb_bytes:
+            thumb_ok = True
+            break
+    if not thumb_ok:
+        raise RuntimeError(
+            f"Thumbnail validation failed: expected 1280x720 JPEG < {max_thumb_bytes} bytes, "
+            f"got dims={dims}, size={len(data)} bytes"
+        )
 
     # Encode uniform H.264/AAC segments + compute exact chapters.json & captions.srt
     seg_paths: list[Path] = []
@@ -578,7 +683,7 @@ def main() -> int:
         cursor += x["dur"]
 
     concat_txt = WORK_DIR / "concat.txt"
-    concat_txt.write_text("\n".join(f"file '{sp.resolve()}'" for sp in seg_paths), encoding="utf-8")
+    concat_txt.write_text("\n".join(concat_escape(sp) for sp in seg_paths), encoding="utf-8")
     raw_mp4 = WORK_DIR / "raw_concat.mp4"
     final_mp4 = DIST_DIR / "longform.mp4"
 
@@ -606,13 +711,13 @@ def main() -> int:
         print(f"[longform-render] Ambient mix skipped ({exc}); using clean narration.")
         final_mp4.write_bytes(raw_mp4.read_bytes())
 
+    measured_dur = ffprobe_duration(final_mp4)
+    if measured_dur < 480.0:
+        raise RuntimeError(f"Long-form video below 8-minute floor: {measured_dur:.1f}s < 480.0s")
+
     # Write chapters.json, captions.srt, and render_meta.json
     (DIST_DIR / "chapters.json").write_text(json.dumps(chapters_out, indent=2), encoding="utf-8")
-    srt_lines = [
-        f"{i + 1}\n{fmt_srt_ts(s)} --> {fmt_srt_ts(e)}\n{txt}\n"
-        for i, (s, e, txt) in enumerate(srt_cues)
-    ]
-    (DIST_DIR / "captions.srt").write_text("\n".join(srt_lines), encoding="utf-8")
+    write_srt_file(srt_cues, DIST_DIR / "captions.srt")
     (DIST_DIR / "render_meta.json").write_text(
         json.dumps(
             {
@@ -631,6 +736,22 @@ def main() -> int:
         f"{final_mp4.stat().st_size / (1024 * 1024):.1f} MB) | thumb={thumb_jpg.stat().st_size // 1024} KB"
     )
     return 0
+
+
+def main() -> int:
+    initial_job_id = ""
+    try:
+        raw = os.getenv("JOB_PAYLOAD_JSON", "").strip()
+        payload = json.loads(raw) if raw and raw != "null" else {}
+        initial_job_id = str(payload.get("job_id") or os.getenv("JOB_ID_INPUT", "")).strip()
+    except Exception:
+        pass
+    try:
+        return render_main()
+    except Exception as exc:
+        print(f"[longform-render] FATAL: {exc}", file=sys.stderr)
+        notify_worker(initial_job_id, "failed", error_message=str(exc)[:400])
+        return 1
 
 
 if __name__ == "__main__":

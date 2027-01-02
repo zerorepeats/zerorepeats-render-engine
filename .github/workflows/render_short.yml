@@ -9,9 +9,17 @@ on:
         description: "D1 Job ID to fetch and render"
         required: true
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   render_short:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout render engine
         uses: actions/checkout@v4
@@ -82,4 +90,37 @@ jobs:
           )
           print("Callback HTTP", res.status_code, res.text)
           res.raise_for_status()
+          '
+
+      - name: Notify Worker on render failure
+        if: failure()
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          JOB_ID_INPUT: ${{ github.event.inputs.job_id }}
+          JOB_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -c '
+          import json, os, requests
+          raw = os.environ.get("JOB_PAYLOAD_JSON", "").strip()
+          payload = json.loads(raw) if raw and raw != "null" else {}
+          job_id = str(payload.get("job_id") or os.environ.get("JOB_ID_INPUT", "") or "").strip()
+          if not job_id and os.path.exists("dist/render_meta.json"):
+              job_id = str(json.load(open("dist/render_meta.json")).get("job_id") or "").strip()
+          if not job_id or not (os.environ.get("WORKER_URL") and os.environ.get("INTERNAL_API_SECRET")):
+              print("[failure-callback] Missing job_id or Worker credentials — skipping.")
+              raise SystemExit(0)
+          res = requests.post(
+              os.environ["WORKER_URL"].rstrip("/") + "/webhooks/render-complete",
+              headers={"Authorization": "Bearer " + os.environ["INTERNAL_API_SECRET"].strip(), "Content-Type": "application/json"},
+              json={
+                  "job_id": job_id,
+                  "status": "failed",
+                  "auto_publish": False,
+                  "error_message": "Render workflow failed: " + os.environ.get("GITHUB_RUN_URL", ""),
+              },
+              timeout=25,
+          )
+          print("Failure callback HTTP", res.status_code, res.text)
           '

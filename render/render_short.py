@@ -122,6 +122,19 @@ def format_ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def initial_job_id() -> str:
+    """Resolve job_id before load_job() so failure callbacks can identify the job on fetch errors."""
+    raw_payload = os.getenv("JOB_PAYLOAD_JSON", "").strip()
+    if raw_payload and raw_payload != "null":
+        try:
+            payload = json.loads(raw_payload)
+            if isinstance(payload, dict) and payload.get("job_id"):
+                return str(payload["job_id"]).strip()
+        except json.JSONDecodeError:
+            pass
+    return os.getenv("JOB_ID_INPUT", "").strip()
+
+
 def load_job() -> tuple[str, str, dict[str, Any]]:
     raw_payload = os.getenv("JOB_PAYLOAD_JSON", "").strip()
     payload: dict[str, Any] = {}
@@ -244,7 +257,7 @@ def synthesize_elevenlabs(text: str, out_mp3: Path, api_key: str, voice_id: str)
     return chars_to_word_timings(align)
 
 
-async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> list[dict[str, Any]]:
+async def _synthesize_edge_once(text: str, out_mp3: Path, voice: str, rate: str) -> list[dict[str, Any]]:
     try:
         comm = edge_tts.Communicate(text, voice=voice, rate=rate, boundary="WordBoundary")
     except TypeError:
@@ -260,7 +273,20 @@ async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> li
                 start = chunk["offset"] / 10_000_000.0
                 dur = chunk["duration"] / 10_000_000.0
                 words.append({"text": chunk["text"], "start": start, "end": start + max(0.07, dur)})
+    if not out_mp3.exists() or out_mp3.stat().st_size <= 100:
+        raise RuntimeError("edge-tts produced an empty audio file")
     return words
+
+
+async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> list[dict[str, Any]]:
+    for attempt in range(4):
+        try:
+            return await _synthesize_edge_once(text, out_mp3, voice, rate)
+        except Exception as exc:
+            if attempt == 3:
+                raise RuntimeError(f"edge-tts failed after 4 tries: {exc}") from exc
+            await asyncio.sleep(1.5 * (attempt + 1))
+    raise RuntimeError("edge-tts failed unexpectedly")
 
 
 def map_timings_to_display_words(display_text: str, tts_words: list[dict[str, Any]], raw_dur: float) -> list[dict[str, Any]]:
@@ -1343,7 +1369,7 @@ def send_telegram_video(mp4_path: Path, script: dict[str, Any], run_url: str, vo
 # ---------------- Main Render Pipeline ----------------
 
 def render_pipeline() -> int:
-    job_id = ""
+    job_id = initial_job_id()
     run_url = os.getenv("GITHUB_RUN_URL", "").strip() or None
     try:
         job_id, slug, script = load_job()
