@@ -90,6 +90,11 @@ def fetch_pixabay_data_uri(query: str, cache: dict[str, str]) -> str:
             },
             timeout=15,
         )
+        try:
+            import usage_tracker as _ut
+            _ut.record_pixabay(getattr(res, "headers", None), status=res.status_code)
+        except Exception:
+            pass
         if not res.ok:
             cache[q] = ""
             return ""
@@ -155,11 +160,21 @@ def synthesize_beat_audio(text: str, voice: str, rate: str, mp3_path: Path, wav_
                 msg = str(exc)
                 is_1006 = "1006" in msg or "turn.start" in msg
                 wait_s = (6.0 * (attempt + 1)) if is_1006 else (2.0 * (attempt + 1))
+                try:
+                    import usage_tracker as _ut
+                    _ut.record_edge_tts(ok=False, is_1006=is_1006, error=msg)
+                except Exception:
+                    pass
                 print(f"[longform-render] TTS voice={candidate_voice} attempt={attempt + 1} failed ({exc}); sleeping {wait_s:.1f}s")
                 if attempt == 0:
                     import time
                     time.sleep(wait_s)
         if last_exc is None:
+            try:
+                import usage_tracker as _ut
+                _ut.record_edge_tts(ok=True, fallback_voice=candidate_voice if v_idx > 0 else None)
+            except Exception:
+                pass
             if v_idx > 0:
                 print(f"[longform-render] TTS recovered using fallback voice={candidate_voice}")
             break

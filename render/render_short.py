@@ -255,6 +255,11 @@ def synthesize_elevenlabs(text: str, out_mp3: Path, api_key: str, voice_id: str,
         json=payload,
         timeout=35,
     )
+    try:
+        import usage_tracker as _ut
+        _ut.record_elevenlabs(api_key, chars=len(text) if res.ok else 0, status=res.status_code)
+    except Exception:
+        pass
     if not res.ok:
         raise RuntimeError(f"HTTP {res.status_code}: {res.text[:220]}")
     data = res.json()
@@ -306,6 +311,11 @@ async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> li
         for attempt in range(2):
             try:
                 words = await _synthesize_edge_once(text, out_mp3, candidate_voice, rate)
+                try:
+                    import usage_tracker as _ut
+                    _ut.record_edge_tts(ok=True, fallback_voice=candidate_voice if v_idx > 0 else None)
+                except Exception:
+                    pass
                 if v_idx > 0:
                     print(f"[render] TTS recovered using fallback voice={candidate_voice}")
                 return words
@@ -314,6 +324,11 @@ async def synthesize_edge(text: str, out_mp3: Path, voice: str, rate: str) -> li
                 msg = str(exc)
                 is_1006 = "1006" in msg or "turn.start" in msg
                 wait_s = (6.0 * (attempt + 1)) if is_1006 else (2.0 * (attempt + 1))
+                try:
+                    import usage_tracker as _ut
+                    _ut.record_edge_tts(ok=False, is_1006=is_1006, error=msg)
+                except Exception:
+                    pass
                 print(f"[render] TTS voice={candidate_voice} attempt={attempt + 1} failed ({exc}); sleeping {wait_s:.1f}s")
                 if attempt == 0:
                     await asyncio.sleep(wait_s)
@@ -358,6 +373,11 @@ def fetch_pixabay_broll(query: str, out_mp4: Path, scene_idx: int) -> Path | Non
                 params={"key": api_key, "q": q[:90], "per_page": 8, "safesearch": "true"},
                 timeout=20,
             )
+            try:
+                import usage_tracker as _ut
+                _ut.record_pixabay(getattr(res, "headers", None), status=res.status_code)
+            except Exception:
+                pass
             if not res.ok:
                 print(f"[media] Pixabay HTTP {res.status_code} for '{q}'")
                 continue
@@ -400,6 +420,11 @@ def fetch_cloudflare_flux_art(prompt: str, out_jpg: Path) -> str | None:
             json={"prompt": styled_prompt, "steps": 4},
             timeout=45,
         )
+        try:
+            import usage_tracker as _ut
+            _ut.record_cloudflare_ai(neurons_est=65.0 if res.ok else 0.0, status=res.status_code)
+        except Exception:
+            pass
         if not res.ok:
             print(f"[media] Cloudflare FLUX HTTP {res.status_code}: {res.text[:200]}")
             return None
