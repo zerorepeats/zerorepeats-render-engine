@@ -20,7 +20,7 @@ WIDTH, HEIGHT = 1920, 1080
 
 
 def esc(v: Any) -> str:
-    return html.escape(str(v ?? "" if False else ("" if v is None else v)))
+    return html.escape("" if v is None else str(v))
 
 
 def ffprobe_duration(path: Path) -> float:
