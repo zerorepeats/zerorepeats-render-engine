@@ -9,6 +9,11 @@ import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
+_RENDER_DIR = Path(__file__).resolve().parent
+if str(_RENDER_DIR) not in sys.path:
+    sys.path.insert(0, str(_RENDER_DIR))
+import audio_engine
+import visual_engine
 from typing import Any
 
 import edge_tts
@@ -758,21 +763,113 @@ def render_thumbnail_variant_html(variant: dict[str, Any], palette: dict[str, st
 </body></html>"""
 
 
-def encode_segment(png_path: Path, wav_path: Path, dur_s: float, out_mp4: Path) -> None:
+def encode_segment(png_path: Path, wav_path: Path, dur_s: float, out_mp4: Path, is_chapter_card: bool = False) -> None:
+    vf = "scale=1920:1080,setsar=1,format=yuv420p"
+    if is_chapter_card and dur_s >= 0.8:
+        vf = f"scale=1920:1080,setsar=1,fade=t=in:st=0:d=0.22,fade=t=out:st={max(0.25, dur_s - 0.25):.3f}:d=0.25,format=yuv420p"
     subprocess.run(
         [
             "ffmpeg", "-y",
             "-loop", "1", "-framerate", "30", "-i", str(png_path),
             "-i", str(wav_path),
             "-t", f"{dur_s:.3f}",
+            "-vf", vf,
             "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-            "-crf", "23", "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+            "-crf", "22", "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+            "-video_track_timescale", "15360",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             "-movflags", "+faststart",
             str(out_mp4),
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+
+
+def mix_sfx_into_wav(base_wav: Path, cues: list[tuple[Path, int, float]], out_wav: Path) -> Path:
+    """Layer timed stereo SFX cues (path, delay_ms, volume) onto base_wav preserving exact length."""
+    valid = [(p, max(0, int(ms)), float(vol)) for p, ms, vol in cues if p and p.exists()]
+    if not valid:
+        shutil.copy2(base_wav, out_wav)
+        return out_wav
+    cmd = ["ffmpeg", "-y", "-i", str(base_wav)]
+    filters: list[str] = ["[0:a]aresample=48000,aformat=channel_layouts=stereo[base]"]
+    labels = ["[base]"]
+    for idx, (p, ms, vol) in enumerate(valid, start=1):
+        cmd.extend(["-i", str(p)])
+        filters.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={vol:.3f},adelay={ms}|{ms}[s{idx}]")
+        labels.append(f"[s{idx}]")
+    filters.append(f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]")
+    cmd.extend(["-filter_complex", ";".join(filters), "-map", "[aout]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)])
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return out_wav
+
+
+def encode_animated_beat(stage_pngs: list[Path], wav_path: Path, dur_s: float, out_mp4: Path, mod: str, motion_style: str = "staged_xfade") -> None:
+    """Encode 2-3 progressive-reveal PNG stages with smooth FFmpeg xfade transitions."""
+    if motion_style == "still_fade" or len(stage_pngs) < 2 or dur_s < 4.0:
+        encode_segment(stage_pngs[-1], wav_path, dur_s, out_mp4, is_chapter_card=False)
+        return
+
+    xf = 0.22
+    if mod == "network_flow":
+        trans = "smoothleft"
+    elif mod in ("bullet_board", "comparison_split"):
+        trans = "slideup"
+    else:
+        trans = "fade"
+
+    if len(stage_pngs) >= 3 and dur_s >= 5.5:
+        d0 = round(dur_s * 0.26, 3)
+        d1 = round(dur_s * 0.34, 3)
+        d2 = round(dur_s - d0 - d1, 3)
+        inputs = [
+            "-loop", "1", "-framerate", "30", "-t", f"{d0:.3f}", "-i", str(stage_pngs[0]),
+            "-loop", "1", "-framerate", "30", "-t", f"{d1 + xf:.3f}", "-i", str(stage_pngs[1]),
+            "-loop", "1", "-framerate", "30", "-t", f"{d2 + xf:.3f}", "-i", str(stage_pngs[2]),
+            "-i", str(wav_path),
+        ]
+        fc = (
+            f"[0:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v0];"
+            f"[1:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v1];"
+            f"[2:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v2];"
+            f"[v0][v1]xfade=transition={trans}:duration={xf:.2f}:offset={max(0.2, d0 - xf):.3f}[vx1];"
+            f"[vx1][v2]xfade=transition={trans}:duration={xf:.2f}:offset={max(0.4, d0 + d1 - xf):.3f}[vout]"
+        )
+        amap = "3:a"
+    else:
+        d0 = round(dur_s * 0.38, 3)
+        d1 = round(dur_s - d0, 3)
+        inputs = [
+            "-loop", "1", "-framerate", "30", "-t", f"{d0:.3f}", "-i", str(stage_pngs[0]),
+            "-loop", "1", "-framerate", "30", "-t", f"{d1 + xf:.3f}", "-i", str(stage_pngs[-1]),
+            "-i", str(wav_path),
+        ]
+        fc = (
+            f"[0:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v0];"
+            f"[1:v]scale=1920:1080,setsar=1,fps=30,format=yuv420p,settb=AVTB[v1];"
+            f"[v0][v1]xfade=transition={trans}:duration={xf:.2f}:offset={max(0.2, d0 - xf):.3f}[vout]"
+        )
+        amap = "2:a"
+
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", *inputs,
+                "-filter_complex", fc,
+                "-map", "[vout]", "-map", amap,
+                "-t", f"{dur_s:.3f}",
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "22", "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                "-video_track_timescale", "15360",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-movflags", "+faststart",
+                str(out_mp4),
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        print(f"[longform-render] WARNING: xfade fallback for {out_mp4.name} ({exc}); using clean still segment.")
+        encode_segment(stage_pngs[-1], wav_path, dur_s, out_mp4, is_chapter_card=False)
 
 
 def notify_worker(job_id: str, status: str, error_message: str | None = None) -> None:
@@ -908,7 +1005,14 @@ def render_main() -> int:
     # Read render_profile with safe defaults for older jobs
     render_profile = script.get("render_profile") or {}
     voice = str(render_profile.get("voice") or render_profile.get("edge_voice") or vdir.get("edge_voice") or "en-US-AndrewNeural").strip()
-    ambient_gain_db = float(render_profile.get("ambient_gain_db") or -18.0)
+    ambient_gain_db = float(render_profile.get("ambient_gain_db") or -10.0)
+    music_bed = str(render_profile.get("music_bed") or "synthwave_dark").strip()
+    sfx_density = str(render_profile.get("sfx_density") or "medium").strip().lower()
+    motion_style = str(render_profile.get("motion_style") or "staged_xfade").strip().lower()
+    raw_mg = render_profile.get("music_gain_db")
+    music_gain_db = float(raw_mg if raw_mg is not None else -10.0)
+    music_gain_db = max(-18.0, min(-5.0, music_gain_db))
+    print(f"[longform-render] Creative profile: music={music_bed} ({music_gain_db:.1f}dB) | sfx={sfx_density} | motion={motion_style}")
     rate = str(render_profile.get("rate") or vdir.get("tts_rate") or "+3%").strip()
     elevenlabs_stability = float(render_profile.get("elevenlabs_stability") or 0.42)
     elevenlabs_style = float(render_profile.get("elevenlabs_style") or 0.25)
@@ -941,7 +1045,7 @@ def render_main() -> int:
     print(f"[longform-render] Synthesizing {total_beats} beats across {len(chapters)} chapters (voice={voice}, rate={rate})...")
     for ch_idx, ch in enumerate(chapters):
         ch_num = ch_idx + 1
-        ch_title = str(ch.get("title") or f"Chapter {ch_num}").strip()
+        ch_title = visual_engine.clean_chapter_title(str(ch.get("title") or f"Part {ch_num}").strip())
         if ch_idx > 0:
             wav_p = WORK_DIR / f"ch_{ch_num:02d}_bump.wav"
             make_silence_wav(2.0, wav_p)
@@ -958,7 +1062,7 @@ def render_main() -> int:
 
         for b_idx, beat in enumerate(ch.get("beats") or []):
             beat_counter += 1
-            text = str(beat.get("tts_narration") or beat.get("narration") or "").strip()
+            text = visual_engine.normalize_for_tts_v2(str(beat.get("tts_narration") or beat.get("narration") or "").strip())
             if not text:
                 continue
             mp3_p = WORK_DIR / f"ch_{ch_num:02d}_b_{b_idx:02d}.mp3"
@@ -1010,53 +1114,74 @@ def render_main() -> int:
             total_dur = sum(x["dur"] for x in items)
         print(f"[longform-render] Padded duration: {total_dur:.1f}s ({total_dur / 60:.2f} min)")
 
-    # Render PNG slides + thumbnail variants via Playwright (launched once)
-    print("[longform-render] Rendering 1920x1080 slides & 1280x720 thumbnail variants...")
+    # Render progressive-reveal PNG stages + clean A/B/C Playwright thumbnails + QA gate
+    print("[longform-render] Generating procedural stereo soundtrack & SFX pack...")
+    bed_wav = audio_engine.generate_music_bed(WORK_DIR / "music_bed.wav", style=music_bed)
+    sfx_pack = audio_engine.generate_sfx_pack(WORK_DIR / "sfx")
+
+    print("[longform-render] Rendering animated 1920x1080 beat stages & 1280x720 thumbnails...")
+    qa_warnings: list[str] = []
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-
         for idx, x in enumerate(items):
-            png_p = WORK_DIR / f"slide_{idx:03d}.png"
             if x["kind"] == "chapter_card":
+                png_p = WORK_DIR / f"slide_{idx:03d}_card.png"
                 html_doc = render_chapter_card_html(x["ch_num"], len(chapters), x["ch_title"], accent, x["progress_pct"])
+                page.set_content(html_doc, wait_until="load")
+                page.screenshot(path=str(png_p), type="png")
+                x["stage_pngs"] = [png_p]
+                x["mod"] = "chapter_card"
             else:
-                b = x["beat"]
+                beat = x["beat"]
+                mod, norm_p, _ = visual_engine.normalize_beat(beat, x["ch_title"])
+                x["mod"] = mod
                 bg_uri = ""
-                if str(b.get("visual_module") or "") == "broll_focus":
-                    bg_uri = fetch_pixabay_data_uri(str(b.get("broll_query") or ""), pixabay_cache)
-                html_doc = render_beat_html(b, accent, x["ch_num"], len(chapters), x["ch_title"], x["progress_pct"], bg_uri)
-            page.set_content(html_doc, wait_until="load")
-            page.screenshot(path=str(png_p), type="png")
-            x["png"] = png_p
+                if mod == "broll_focus":
+                    q = str(beat.get("broll_query") or norm_p.get("query") or "dark developer desk code").strip()
+                    try:
+                        bg_uri = fetch_pixabay_data_uri(q, pixabay_cache)
+                    except Exception as exc:
+                        print(f"[longform-render] Pixabay skipped for '{q}': {exc}")
+                stage_indices = (0, 1, 2) if (motion_style != "still_fade" and x["dur"] >= 5.5) else ((0, 2) if (motion_style != "still_fade" and x["dur"] >= 4.0) else (2,))
+                s_pngs: list[Path] = []
+                for st in stage_indices:
+                    html_doc, issues = visual_engine.render_beat_stage_html(
+                        beat, accent, x["ch_num"], len(chapters), x["ch_title"], x["progress_pct"], bg_uri=bg_uri, stage=st,
+                    )
+                    if issues:
+                        qa_warnings.extend([f"ch{x['ch_num']}: {iss}" for iss in issues])
+                    png_p = WORK_DIR / f"slide_{idx:03d}_s{st}.png"
+                    page.set_content(html_doc, wait_until="load")
+                    page.screenshot(path=str(png_p), type="png")
+                    s_pngs.append(png_p)
+                x["stage_pngs"] = s_pngs
 
-        # Render thumbnail variants (up to 3)
+        # Render up to 3 clean zero-placeholder A/B/C thumbnails
         t_page = browser.new_page(viewport={"width": 1280, "height": 720})
         archetypes = ["split_compare", "big_metric_shock", "verdict_stamp", "code_diff_reveal", "warning_banner"]
-        palette_names = list(thumbnail_palettes.keys())
-        
+        palette_names = list(visual_engine.PALETTES.keys())
+        default_pal = str(render_profile.get("thumbnail_palette") or palette_names[0]).strip()
+        if not packaging_variants:
+            packaging_variants = [{"thumb_headline": script.get("title") or "FULL BREAKDOWN", "thumb_kicker": "DEEP DIVE"}]
+
         for i, variant in enumerate(packaging_variants[:3]):
-            # Determine archetype for this variant
-            archetype = variant.get("thumb_archetype") or ""
-            if archetype not in archetypes:
-                archetype = archetypes[i % len(archetypes)]
-            
-            # Determine palette for this variant
-            palette_name = variant.get("thumb_palette") or ""
-            if palette_name not in thumbnail_palettes:
-                palette_name = palette_names[i % len(palette_names)]
-            palette = thumbnail_palettes[palette_name]
-            
-            # Render the thumbnail variant
-            html_doc = render_thumbnail_variant_html(variant, palette, archetype)
-            t_page.set_content(html_doc, wait_until="load")
-            thumb_png = WORK_DIR / f"thumb_{chr(97 + i)}.png"  # thumb_a.png, thumb_b.png, thumb_c.png
+            arch = str(variant.get("thumb_archetype") or variant.get("archetype") or "").strip()
+            if arch not in archetypes:
+                arch = archetypes[i % len(archetypes)]
+            pal_name = str(variant.get("thumb_palette") or (default_pal if i == 0 else palette_names[i % len(palette_names)])).strip()
+            if pal_name not in visual_engine.PALETTES:
+                pal_name = palette_names[i % len(palette_names)]
+            t_html = visual_engine.render_clean_thumbnail_html(variant, pal_name, arch, video_title=str(script.get("title") or ""))
+            t_page.set_content(t_html, wait_until="load")
+            thumb_png = WORK_DIR / f"thumb_{chr(97 + i)}.png"
             t_page.screenshot(path=str(thumb_png), type="png")
-            
-            # Convert to JPEG with quality step-down
+
             thumb_jpg = DIST_DIR / f"thumb_{chr(97 + i)}.jpg"
             max_thumb_bytes = 950 * 1024
             thumb_ok = False
+            dims = None
+            data = b""
             for quality in (3, 5, 8, 11, 15, 20, 28):
                 subprocess.run(
                     ["ffmpeg", "-y", "-i", str(thumb_png), "-q:v", str(quality), str(thumb_jpg)],
@@ -1067,58 +1192,22 @@ def render_main() -> int:
                 if dims == (1280, 720) and len(data) < max_thumb_bytes:
                     thumb_ok = True
                     break
-            
             if not thumb_ok:
-                raise RuntimeError(
-                    f"Thumbnail variant {i+1} validation failed: expected 1280x720 JPEG < {max_thumb_bytes} bytes, "
-                    f"got dims={dims}, size={len(data)} bytes"
-                )
-            
-            print(f"[longform-render] Generated thumbnail variant {chr(97 + i)}: {thumb_jpg.stat().st_size // 1024} KB")
-        
+                raise RuntimeError(f"Thumbnail variant {chr(97 + i)} invalid: dims={dims}, size={len(data)} bytes")
+            print(f"[longform-render] Generated clean thumb_{chr(97 + i)}.jpg ({arch}/{pal_name}, {len(data) // 1024} KB)")
         browser.close()
 
-    # Ensure at least thumb_a.jpg exists and copy it to thumbnail.jpg for backward compatibility
-    thumb_a = DIST_DIR / "thumb_a.jpg"
-    thumb_b = DIST_DIR / "thumb_b.jpg"
-    thumb_c = DIST_DIR / "thumb_c.jpg"
-    thumb_main = DIST_DIR / "thumbnail.jpg"
-    
-    if thumb_a.exists():
-        shutil.copy2(thumb_a, thumb_main)
-        print(f"[longform-render] Copied thumb_a.jpg to thumbnail.jpg ({thumb_main.stat().st_size // 1024} KB)")
+    if qa_warnings:
+        print(f"[visual-qa] WARNING: {len(qa_warnings)} issue(s) flagged: {qa_warnings[:10]}")
     else:
-        # Fallback: render a default thumbnail if no variants were provided
-        print("[longform-render] No thumbnail variants found, creating default thumbnail...")
-        t_bg = fetch_pixabay_data_uri("dark futuristic server code", pixabay_cache)
-        with sync_playwright() as p:
-            browser = p.chromium.launch()
-            t_page = browser.new_page(viewport={"width": 1280, "height": 720})
-            t_page.set_content(render_thumbnail_html(script.get("thumbnail") or {}, accent, bg_uri=t_bg), wait_until="load")
-            t_page.screenshot(path=str(WORK_DIR / "thumb_fallback.png"), type="png")
-            browser.close()
-        
-        # Convert to JPEG
-        max_thumb_bytes = 950 * 1024
-        thumb_ok = False
-        for quality in (3, 5, 8, 11, 15, 20, 28):
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(WORK_DIR / "thumb_fallback.png"), "-q:v", str(quality), str(thumb_main)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            data = thumb_main.read_bytes()
-            dims = jpeg_dimensions(data)
-            if dims == (1280, 720) and len(data) < max_thumb_bytes:
-                thumb_ok = True
-                break
-        
-        if not thumb_ok:
-            raise RuntimeError(
-                f"Fallback thumbnail validation failed: expected 1280x720 JPEG < {max_thumb_bytes} bytes, "
-                f"got dims={dims}, size={len(data)} bytes"
-            )
+        print("[visual-qa] PASSED: zero blank slides or leaked placeholders.")
 
-    # Encode uniform H.264/AAC segments + compute exact chapters.json & captions.srt
+    thumb_a = DIST_DIR / "thumb_a.jpg"
+    thumb_main = DIST_DIR / "thumbnail.jpg"
+    shutil.copy2(thumb_a, thumb_main)
+    print(f"[longform-render] Set thumbnail.jpg from thumb_a.jpg ({thumb_main.stat().st_size // 1024} KB)")
+
+    # Encode animated segments with timed SFX + build exact chapters.json & captions.srt
     seg_paths: list[Path] = []
     chapters_out: list[dict[str, Any]] = []
     seen_ch: set[int] = set()
@@ -1128,17 +1217,40 @@ def render_main() -> int:
     for idx, x in enumerate(items):
         if x["ch_num"] not in seen_ch:
             chapters_out.append({
-                "title": x["ch_title"],
+                "title": visual_engine.clean_chapter_title(x["ch_title"]),
                 "start_sec": round(cursor, 2),
                 "timestamp": "00:00" if not chapters_out else fmt_yt_ts(cursor),
             })
             seen_ch.add(x["ch_num"])
 
-        if x["kind"] == "beat":
-            append_srt_cues(srt_cues, str(x["beat"].get("narration") or ""), cursor + x["lead_s"], x["speech_dur"])
+        cues: list[tuple[Path, int, float]] = []
+        if x["kind"] == "chapter_card":
+            if sfx_density != "off":
+                cues.append((sfx_pack["whoosh"], 40, 0.50 if sfx_density != "low" else 0.30))
+        else:
+            beat = x["beat"]
+            append_srt_cues(srt_cues, str(beat.get("narration") or ""), cursor + x["lead_s"], x["speech_dur"])
+            if sfx_density != "off":
+                mod = x.get("mod", "")
+                d0_ms = int(round(x["dur"] * 0.26 * 1000))
+                if mod in ("code_xray", "terminal_live"):
+                    cues.append((sfx_pack["key_blip"], 90, 0.32))
+                    if sfx_density in ("medium", "high"):
+                        cues.append((sfx_pack["key_blip"], d0_ms, 0.26))
+                elif mod == "stat_callout":
+                    cues.append((sfx_pack["pop"], 110, 0.36))
+                elif beat.get("aside_badge"):
+                    cues.append((sfx_pack["sting"], d0_ms, 0.34))
+                elif sfx_density == "high":
+                    cues.append((sfx_pack["pop"], d0_ms, 0.20))
 
+        sfx_wav = WORK_DIR / f"seg_{idx:03d}_sfx.wav"
+        mix_sfx_into_wav(x["wav"], cues, sfx_wav)
         seg_p = WORK_DIR / f"seg_{idx:03d}.mp4"
-        encode_segment(x["png"], x["wav"], x["dur"], seg_p)
+        if x["kind"] == "chapter_card":
+            encode_segment(x["stage_pngs"][0], sfx_wav, x["dur"], seg_p, is_chapter_card=True)
+        else:
+            encode_animated_beat(x["stage_pngs"], sfx_wav, x["dur"], seg_p, x.get("mod", ""), motion_style=motion_style)
         seg_paths.append(seg_p)
         cursor += x["dur"]
 
@@ -1152,24 +1264,31 @@ def render_main() -> int:
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
-    # Subtle copyright-free ambient synth bed mixed under narration (safe fallback to voice-only)
+    # Audible procedural stereo soundtrack sidechain-ducked beneath narration
     try:
         subprocess.run(
             [
-                "ffmpeg", "-y", "-i", str(raw_mp4),
-                "-f", "lavfi", "-t", f"{cursor:.3f}",
-                "-i", "aevalsrc='0.016*sin(2*PI*55*t)+0.011*sin(2*PI*82.41*t)|0.016*sin(2*PI*55*t)+0.011*sin(2*PI*110*t)':s=48000",
-                "-filter_complex", "[1:a]lowpass=f=220,volume=0.32[bed];[0:a][bed]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
+                "ffmpeg", "-y",
+                "-i", str(raw_mp4),
+                "-stream_loop", "-1", "-t", f"{cursor:.3f}", "-i", str(bed_wav),
+                "-filter_complex",
+                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_gain_db:.1f}dB,"
+                f"afade=t=in:st=0:d=1.2,afade=t=out:st={max(0.2, cursor - 2.2):.3f}:d=2.2[bed_raw];"
+                f"[0:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[vmain][vsc];"
+                f"[bed_raw][vsc]sidechaincompress=threshold=0.03:ratio=3.8:attack=20:release=280:makeup=1[bed_duck];"
+                f"[vmain][bed_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]",
                 "-map", "0:v:0", "-map", "[aout]",
+                "-t", f"{cursor:.3f}",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-movflags", "+faststart",
                 str(final_mp4),
             ],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        print(f"[longform-render] Mixed ducked stereo music bed ({music_bed} @ {music_gain_db:.1f}dB)")
     except Exception as exc:
-        print(f"[longform-render] Ambient mix skipped ({exc}); using clean narration.")
-        final_mp4.write_bytes(raw_mp4.read_bytes())
+        print(f"[longform-render] Music mix warning ({exc}); using narration+SFX track.")
+        shutil.copy2(raw_mp4, final_mp4)
 
     measured_dur = ffprobe_duration(final_mp4)
     if measured_dur < 480.0:
