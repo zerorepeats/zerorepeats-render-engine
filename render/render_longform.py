@@ -122,10 +122,44 @@ async def _tts_save(text: str, voice: str, rate: str, out_path: Path) -> None:
             await asyncio.sleep(1.5 * (attempt + 1))
 
 
-def synthesize_beat_audio(text: str, voice: str, rate: str, mp3_path: Path, wav_path: Path, 
+FALLBACK_EDGE_VOICES = (
+    "en-US-AndrewNeural",
+    "en-US-BrianNeural",
+    "en-US-AriaNeural",
+    "en-GB-RyanNeural",
+    "en-US-ChristopherNeural",
+)
+
+
+def synthesize_beat_audio(text: str, voice: str, rate: str, mp3_path: Path, wav_path: Path,
                           lead_s: float = 0.14, tail_s: float = 0.30,
                           apply_loudnorm: bool = True, ambient_gain_db: float = 0.0) -> tuple[float, float]:
-    asyncio.run(_tts_save(text, voice, rate, mp3_path))
+    voices = [voice]
+    for v in FALLBACK_EDGE_VOICES:
+        if v not in voices:
+            voices.append(v)
+    last_exc: Exception | None = None
+    for v_idx, candidate_voice in enumerate(voices):
+        for attempt in range(2):
+            try:
+                asyncio.run(_tts_save(text, candidate_voice, rate, mp3_path))
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                is_1006 = "1006" in msg or "turn.start" in msg
+                wait_s = (6.0 * (attempt + 1)) if is_1006 else (2.0 * (attempt + 1))
+                print(f"[longform-render] TTS voice={candidate_voice} attempt={attempt + 1} failed ({exc}); sleeping {wait_s:.1f}s")
+                if attempt == 0:
+                    import time
+                    time.sleep(wait_s)
+        if last_exc is None:
+            if v_idx > 0:
+                print(f"[longform-render] TTS recovered using fallback voice={candidate_voice}")
+            break
+    if last_exc is not None:
+        raise last_exc
     raw_dur = ffprobe_duration(mp3_path)
     delay_ms = int(round(lead_s * 1000))
     
