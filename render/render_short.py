@@ -74,8 +74,36 @@ PRONUNCIATION_RULES: list[tuple[str, Any, int]] = [
 
 def normalize_for_tts(text: str) -> str:
     out = text
+    # Modern dev/AI TTS pronunciation fixes
+    modern_rules = [
+        (r"\bpytest\b", "pie-test", re.IGNORECASE),
+        (r"\bmypy\b", "my-pie", re.IGNORECASE),
+        (r"\bPydantic\b", "pie-dantic", re.IGNORECASE),
+        (r"\bGraphQL\b", "graph-Q-L", re.IGNORECASE),
+        (r"\bOAuth\b", "oh-auth", re.IGNORECASE),
+        (r"\bCORS\b", "cores", 0),  # Pronounced like "cores"
+        (r"\bCI/CD\b", "C-I-C-D", 0),
+        (r"\bSaaS\b", "sass", 0),
+        (r"\bAPI\b", "A-P-I", 0),
+        (r"\bLLM\b", "L-L-M", 0),
+        (r"\bSQLite\b", "sequel-lite", re.IGNORECASE),
+        (r"\bPostgreSQL\b", "postgres-Q-L", re.IGNORECASE),
+        (r"\bFastAPI\b", "fast-A-P-I", re.IGNORECASE),
+        (r"\bRAG\b", "rag", 0),
+        (r"\bLoRA\b", "lora", 0),  # Pronounced "lora"
+        (r"\bvLLM\b", "V-L-L-M", 0),
+        (r"\bCUDA\b", "cuda", 0),
+        (r"\bGB/s\b", "gigabytes per second", 0),
+        (r"(?:(?<=\d)|\b)k/mo\b", "kay per month", 0),
+    ]
+    
+    for pattern, repl, flags in modern_rules:
+        out = re.sub(pattern, repl, out, flags=flags)
+    
+    # Apply original pronunciation rules
     for pattern, repl, flags in PRONUNCIATION_RULES:
         out = re.sub(pattern, repl, out, flags=flags)
+    
     return out
 
 
@@ -228,15 +256,16 @@ def chars_to_word_timings(alignment: dict[str, Any]) -> list[dict[str, Any]]:
     return words
 
 
-def synthesize_elevenlabs(text: str, out_mp3: Path, api_key: str, voice_id: str) -> list[dict[str, Any]]:
+def synthesize_elevenlabs(text: str, out_mp3: Path, api_key: str, voice_id: str, 
+                          stability: float = 0.42, style: float = 0.25) -> list[dict[str, Any]]:
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps"
     payload = {
         "text": text,
         "model_id": "eleven_flash_v2_5",
         "voice_settings": {
-            "stability": 0.42,
+            "stability": stability,
             "similarity_boost": 0.78,
-            "style": 0.25,
+            "style": style,
             "use_speaker_boost": True,
         },
     }
@@ -664,6 +693,21 @@ HTML_TEMPLATE = r"""<!doctype html>
     border: 1.5px solid __ACCENT__; padding: 9px 18px; border-radius: 999px;
   }
 
+  /* First Frame Hook - visible only at 0.0s */
+  #firstFrameHook {
+    position: absolute; top: 200px; left: 56px; right: 56px; z-index: 40;
+    font-size: 72px; font-weight: 900; line-height: 1.08; letter-spacing: -0.02em;
+    color: #ffffff; text-transform: uppercase; text-align: center;
+    text-shadow: 0 8px 32px rgba(0,0,0,0.85);
+    opacity: 0; /* Initially hidden, shown only at frame 0 of scene 1 */
+    display: flex; flex-direction: row; flex-wrap: wrap; justify-content: center; align-items: center; gap: 10px;
+  }
+  .hook-word {
+    background: linear-gradient(135deg, __ACCENT__, #ffffff);
+    -webkit-background-clip: text; background-clip: text;
+    color: transparent; padding: 0 10px;
+  }
+
   /* Main center-upper safe zone (leaves bottom 490px clean for YT/IG UI + crisp captions) */
   #camera {
     position: absolute; top: 136px; left: 56px; right: 56px; bottom: 480px; z-index: 10;
@@ -866,6 +910,7 @@ HTML_TEMPLATE = r"""<!doctype html>
   </div>
 
   <div id="camera"></div>
+  <div id="firstFrameHook"></div>
 
 <script>
 (() => {
@@ -1100,10 +1145,29 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
   }
 
+  // Setup first frame hook
+  const firstFrameHook = document.getElementById("firstFrameHook");
+  if (CFG.first_frame_hook) {
+    const words = CFG.first_frame_hook.split(/\s+/).slice(0, 7); // 3-7 words
+    firstFrameHook.innerHTML = words.map(w => `<span class="hook-word">${esc(w)}</span>`).join("");
+  }
+
   const flashEl = document.getElementById("flashOverlay");
   const fillEl = document.getElementById("progressFill");
 
   window.renderFrame = function(t, dur, amp, globalProg) {
+    // First frame hook: visible only at scene 0 (idx == 0) and at t == 0.0, fades out quickly
+    if (firstFrameHook && CFG.first_frame_hook && CFG.is_first_scene) {
+      if (t === 0) {
+        firstFrameHook.style.opacity = "1";
+        firstFrameHook.style.display = "flex";
+      } else if (t < 0.12) {
+        firstFrameHook.style.opacity = (1 - t / 0.12).toFixed(3);
+      } else {
+        firstFrameHook.style.display = "none";
+      }
+    }
+    
     if (!CFG.transparent_bg && !CFG.art_img) {
       drawCanvasBg(t, amp);
     } else if (CFG.art_img) {
@@ -1221,9 +1285,20 @@ HTML_TEMPLATE = r"""<!doctype html>
 """
 
 
-def build_v4_scene_html(cfg: dict[str, Any]) -> str:
+def build_v4_scene_html(cfg: dict[str, Any], is_first_scene: bool = False) -> str:
     r, g, b = cfg["rgb"]
-    safe_json = json.dumps(cfg).replace("</", "<\\/")
+    # Get first_frame_hook from script or generate from headline
+    first_frame_hook = cfg.get("first_frame_hook") or ""
+    if not first_frame_hook and cfg.get("headline"):
+        words = cfg["headline"].split()[:5]  # 3-7 words from headline
+        first_frame_hook = " ".join(words)
+    
+    # Add first_frame_hook to cfg along with is_first_scene flag
+    cfg_with_hook = cfg.copy()
+    cfg_with_hook["first_frame_hook"] = first_frame_hook
+    cfg_with_hook["is_first_scene"] = is_first_scene
+    
+    safe_json = json.dumps(cfg_with_hook).replace("</", "<\\/")
     return (
         HTML_TEMPLATE
         .replace("__SCENE_CFG__", safe_json)
@@ -1335,6 +1410,16 @@ def notify_worker(job_id: str, status: str, artifact_url: str | None = None, err
             timeout=20,
         )
         print(f"[worker] Callback ({status}) -> HTTP {res.status_code}")
+        
+        # Create sentinel file when failure notification succeeds (HTTP 2xx)
+        if status == "failed" and 200 <= res.status_code < 300:
+            sentinel_path = DIST_DIR / ".failure_notified"
+            try:
+                DIST_DIR.mkdir(parents=True, exist_ok=True)
+                sentinel_path.write_text(f"Job {job_id} failure notified at {res.status_code}")
+                print(f"[worker] Created sentinel file at {sentinel_path}")
+            except Exception as exc:
+                print(f"[worker] Warning: Could not create sentinel file: {exc}")
     except Exception as exc:
         print(f"[worker] Callback warning: {exc}")
 
@@ -1374,26 +1459,56 @@ def render_pipeline() -> int:
     try:
         job_id, slug, script = load_job()
         scenes = script["scenes"]
-        vdir = script.get("visual_direction") or {}
+        
+        # Get render_profile with safe defaults for older jobs
+        render_profile = script.get("render_profile") or {}
+        visual_dir = script.get("visual_direction") or {}
+        
+        # Merge render_profile into visual_dir for backward compatibility
+        vdir = {**visual_dir, **render_profile}
+        
         accent = sanitize_hex(vdir.get("accent_hex"))
         rgb = list(hex_to_rgb(accent))
         pillar = script.get("topic_pillar", "ai-workflow")
         dm_keyword = (script.get("dm_keyword") or "STACK").upper()
+        
+        # Render profile settings with defaults
         tts_rate = str(vdir.get("tts_rate") or "+12%")
-        pad_sec = float(vdir.get("scene_pad_sec") or 0.10)
+        pad_sec = float(vdir.get("pause_ms_between_scenes") or 100) / 1000.0  # Convert ms to seconds
         caption_style = str(vdir.get("caption_style") or "pop_center")
         music_mood = str(vdir.get("music_mood") or "cyber_dark")
         edge_voice = str(vdir.get("edge_voice") or EDGE_VOICE_MAP.get(vdir.get("voice_style", ""), "en-US-AndrewMultilingualNeural"))
+        
+        # Voice settings with render_profile overrides
+        voice_rate = str(render_profile.get("rate") or tts_rate)
+        voice_pitch = str(render_profile.get("pitch") or "default")
+        edge_voice = str(render_profile.get("edge_voice") or edge_voice)
+        
+        # ElevenLabs settings if available
+        elevenlabs_stability = float(render_profile.get("elevenlabs_stability") or 0.42)
+        elevenlabs_style = float(render_profile.get("elevenlabs_style") or 0.25)
+        elevenlabs_voice_id = str(render_profile.get("elevenlabs_voice_id") or "").strip()
+        
+        # Accent palette for visual elements
+        accent_palette = render_profile.get("accent_palette") or [accent]
+        if isinstance(accent_palette, str):
+            accent_palette = [accent_palette]
+        
+        # Ambient gain for audio mastering
+        ambient_gain_db = float(render_profile.get("ambient_gain_db") or 0.0)
 
         el_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
-        el_voice_id = resolve_elevenlabs_voice_id(el_key) if el_key else None
+        el_voice_id = (elevenlabs_voice_id or resolve_elevenlabs_voice_id(el_key)) if el_key else None
         use_elevenlabs = bool(el_key and el_voice_id)
         voice_engine = "ElevenLabs" if use_elevenlabs else "Edge-TTS"
 
         print(
             f"[render] Job={job_id} | Slug={slug} | Beats={len(scenes)} | Accent={accent} "
-            f"| Voice={voice_engine} | CaptionStyle={caption_style}"
+            f"| Voice={voice_engine} ({edge_voice}) | Rate={voice_rate} | CaptionStyle={caption_style}"
         )
+        
+        if render_profile:
+            print(f"[render] Render Profile: {json.dumps(render_profile, indent=2)}")
 
         if WORK_DIR.exists():
             shutil.rmtree(WORK_DIR)
@@ -1412,14 +1527,18 @@ def render_pipeline() -> int:
             tts_words: list[dict[str, Any]] = []
             if use_elevenlabs and el_voice_id:
                 try:
-                    tts_words = synthesize_elevenlabs(tts_nar, audio_path, el_key, el_voice_id)
+                    tts_words = synthesize_elevenlabs(
+                        tts_nar, audio_path, el_key, el_voice_id,
+                        stability=elevenlabs_stability,
+                        style=elevenlabs_style
+                    )
                 except Exception as exc:
                     print(f"[tts] ElevenLabs failed on beat {idx + 1} ({exc}) — falling back to Edge-TTS")
                     use_elevenlabs = False
                     voice_engine = "Edge-TTS"
-                    tts_words = asyncio.run(synthesize_edge(tts_nar, audio_path, edge_voice, tts_rate))
+                    tts_words = asyncio.run(synthesize_edge(tts_nar, audio_path, edge_voice, voice_rate))
             else:
-                tts_words = asyncio.run(synthesize_edge(tts_nar, audio_path, edge_voice, tts_rate))
+                tts_words = asyncio.run(synthesize_edge(tts_nar, audio_path, edge_voice, voice_rate))
 
             raw_dur = probe_duration(audio_path)
             words = map_timings_to_display_words(display_nar, tts_words, raw_dur)
@@ -1519,7 +1638,7 @@ def render_pipeline() -> int:
 
                 page = browser.new_page(viewport={"width": 1080, "height": 1920}, device_scale_factor=1)
                 cdp = page.context.new_cdp_session(page)
-                page.set_content(build_v4_scene_html(cfg), wait_until="load")
+                page.set_content(build_v4_scene_html(cfg, is_first_scene=(idx == 0)), wait_until="load")
 
                 if page.evaluate("window.__SCENE_IDX") != idx:
                     raise RuntimeError(f"Beat {idx} failed to mount cleanly")
@@ -1612,8 +1731,9 @@ def render_pipeline() -> int:
         filter_complex = (
             f"{''.join(filter_streams)}concat=n={len(clip_paths)}:v=1:a=1[vcat][acat];"
             f"[vcat]subtitles=captions.ass[vout];"
-            f"[acat]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,asplit=2[voice_main][voice_sc];"
-            f"[{sfx_idx}:a]aresample=44100,aformat=channel_layouts=stereo[bg_raw];"
+            f"[acat]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,"
+            f"afade=t=in:st=0:d=0.15,afade=t=out:st={max(0.1, cursor_sec - 0.2)}:d=0.2,asplit=2[voice_main][voice_sc];"
+            f"[{sfx_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={10**(ambient_gain_db/20)}[bg_raw];"
             f"[bg_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=15:release=220:makeup=1[bg_duck];"
             f"[voice_main][bg_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
         )
@@ -1627,7 +1747,7 @@ def render_pipeline() -> int:
                 "-map", "[vout]", "-map", "[aout]",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                 "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k",
+                "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
                 "-movflags", "+faststart",
                 str(final_mp4),
             ],

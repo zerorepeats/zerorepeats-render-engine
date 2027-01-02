@@ -102,7 +102,14 @@ jobs:
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 -c '
-          import json, os, requests
+          import json, os, requests, pathlib
+          
+          # Check for sentinel file to avoid duplicate notifications
+          sentinel_path = pathlib.Path("dist/.failure_notified")
+          if sentinel_path.exists():
+              print("[failure-callback] Sentinel file exists - skipping duplicate failure notification.")
+              raise SystemExit(0)
+          
           raw = os.environ.get("JOB_PAYLOAD_JSON", "").strip()
           payload = json.loads(raw) if raw and raw != "null" else {}
           job_id = str(payload.get("job_id") or os.environ.get("JOB_ID_INPUT", "") or "").strip()

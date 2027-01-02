@@ -4,6 +4,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.parse
@@ -121,14 +122,34 @@ async def _tts_save(text: str, voice: str, rate: str, out_path: Path) -> None:
             await asyncio.sleep(1.5 * (attempt + 1))
 
 
-def synthesize_beat_audio(text: str, voice: str, rate: str, mp3_path: Path, wav_path: Path, lead_s: float = 0.14, tail_s: float = 0.30) -> tuple[float, float]:
+def synthesize_beat_audio(text: str, voice: str, rate: str, mp3_path: Path, wav_path: Path, 
+                          lead_s: float = 0.14, tail_s: float = 0.30,
+                          apply_loudnorm: bool = True, ambient_gain_db: float = 0.0) -> tuple[float, float]:
     asyncio.run(_tts_save(text, voice, rate, mp3_path))
     raw_dur = ffprobe_duration(mp3_path)
     delay_ms = int(round(lead_s * 1000))
+    
+    # Build audio filter chain
+    filter_chain = f"adelay={delay_ms}|{delay_ms}"
+    
+    # Add ambient gain if specified
+    if ambient_gain_db != 0.0:
+        filter_chain += f",volume={ambient_gain_db}dB"
+    
+    # Add fade in/out
+    filter_chain += f",afade=t=in:st=0:d=0.1,afade=t=out:st={raw_dur + lead_s - 0.1}:d=0.1"
+    
+    # Add loudnorm mastering if enabled
+    if apply_loudnorm:
+        filter_chain += ",loudnorm=I=-14:TP=-1.5:LRA=11"
+    
+    # Add final processing
+    filter_chain += f",apad=pad_dur={tail_s:.3f},aresample=48000"
+    
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", str(mp3_path),
-            "-af", f"adelay={delay_ms}|{delay_ms},apad=pad_dur={tail_s:.3f},aresample=48000",
+            "-af", filter_chain,
             "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
             str(wav_path),
         ],
@@ -394,6 +415,315 @@ def render_thumbnail_html(thumb: dict[str, Any], accent: str, bg_uri: str = "") 
 </body></html>"""
 
 
+def render_thumbnail_variant_html(variant: dict[str, Any], palette: dict[str, str], archetype: str) -> str:
+    """Render a thumbnail variant using one of 5 high-contrast HTML/CSS templates."""
+    primary = palette["primary"]
+    secondary = palette["secondary"]
+    bg = palette["bg"]
+    
+    # Extract variant fields with defaults
+    kicker = variant.get("thumb_kicker") or variant.get("badge") or "DEEP DIVE"
+    headline = variant.get("thumb_headline") or variant.get("headline") or "FULL BREAKDOWN"
+    badge = variant.get("thumb_badge") or ""
+    subtext = variant.get("thumb_subtext") or variant.get("subtag") or ""
+    visual_cue = variant.get("visual_cue") or ""
+    
+    # Safe margin for bottom-right duration stamp: right: 180px, bottom: 110px
+    safe_margin = "right: 180px; bottom: 110px;"
+    
+    if archetype == "split_compare":
+        return f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1280px; height: 720px; overflow: hidden;
+    background: linear-gradient(135deg, {bg} 0%, #1a1f2e 100%);
+    color: #fff; font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+    display: flex; align-items: center; padding: 0 80px;
+  }}
+  .split-container {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 60px; width: 100%;
+  }}
+  .side {{
+    padding: 50px 40px; border-radius: 24px; position: relative;
+  }}
+  .side.left {{ background: linear-gradient(135deg, {primary}22, {primary}11); border: 3px solid {primary}; }}
+  .side.right {{ background: linear-gradient(135deg, {secondary}22, {secondary}11); border: 3px solid {secondary}; }}
+  .side-label {{
+    position: absolute; top: -16px; left: 30px;
+    background: {primary}; color: #050811; font-weight: 900; font-size: 22px;
+    padding: 8px 20px; border-radius: 999px; letter-spacing: 0.1em;
+  }}
+  .side.right .side-label {{ background: {secondary}; }}
+  .side-title {{
+    font-size: 68px; font-weight: 900; line-height: 1.05; margin-bottom: 24px;
+    text-shadow: 0 6px 20px rgba(0,0,0,0.5);
+  }}
+  .side-desc {{
+    font-size: 32px; font-weight: 600; line-height: 1.3; color: #cbd5e1;
+  }}
+  .main-headline {{
+    position: absolute; top: 60px; left: 0; right: 0; text-align: center;
+    font-size: 74px; font-weight: 900; letter-spacing: -0.02em;
+    color: #fff; text-shadow: 0 8px 24px rgba(0,0,0,0.7);
+  }}
+  .brand-stamp {{
+    position: absolute; {safe_margin}
+    font-size: 24px; font-weight: 800; letter-spacing: 0.12em; color: rgba(255,255,255,0.75);
+  }}
+</style></head>
+<body>
+  <div class="main-headline">{esc(headline)}</div>
+  <div class="split-container">
+    <div class="side left">
+      <div class="side-label">BEFORE</div>
+      <div class="side-title">{esc(visual_cue.split('|')[0] if '|' in visual_cue else "Legacy")}</div>
+      <div class="side-desc">Traditional approach with common limitations</div>
+    </div>
+    <div class="side right">
+      <div class="side-label">AFTER</div>
+      <div class="side-title">{esc(visual_cue.split('|')[1] if '|' in visual_cue and len(visual_cue.split('|')) > 1 else "Modern")}</div>
+      <div class="side-desc">Optimized solution with measurable improvements</div>
+    </div>
+  </div>
+  <div class="brand-stamp">ZEROREPEATS</div>
+</body></html>"""
+    
+    elif archetype == "big_metric_shock":
+        return f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1280px; height: 720px; overflow: hidden;
+    background: radial-gradient(circle at 30% 30%, {primary}33, transparent 50%),
+                radial-gradient(circle at 70% 70%, {secondary}22, transparent 50%),
+                {bg};
+    color: #fff; font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 80px;
+  }}
+  .metric-badge {{
+    background: {primary}; color: #050811; font-weight: 900; font-size: 32px;
+    padding: 12px 28px; border-radius: 16px; letter-spacing: 0.12em;
+    text-transform: uppercase; margin-bottom: 40px;
+  }}
+  .shock-number {{
+    font-size: 164px; font-weight: 900; line-height: 0.9; color: {secondary};
+    text-shadow: 0 0 40px {secondary}88; margin-bottom: 20px;
+  }}
+  .shock-label {{
+    font-size: 72px; font-weight: 800; line-height: 1.05; text-align: center;
+    max-width: 1000px; margin-bottom: 30px; text-shadow: 0 4px 16px rgba(0,0,0,0.6);
+  }}
+  .context-line {{
+    font-size: 38px; font-weight: 600; color: #cbd5e1; text-align: center;
+    max-width: 900px; line-height: 1.3;
+  }}
+  .brand-stamp {{
+    position: absolute; {safe_margin}
+    font-size: 24px; font-weight: 800; letter-spacing: 0.12em; color: rgba(255,255,255,0.75);
+  }}
+</style></head>
+<body>
+  <div class="metric-badge">{esc(kicker)}</div>
+  <div class="shock-number">{esc(badge or "87%")}</div>
+  <div class="shock-label">{esc(headline)}</div>
+  <div class="context-line">{esc(subtext)}</div>
+  <div class="brand-stamp">ZEROREPEATS</div>
+</body></html>"""
+    
+    elif archetype == "verdict_stamp":
+        return f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1280px; height: 720px; overflow: hidden;
+    background: linear-gradient(135deg, {bg} 0%, #0d1422 100%);
+    color: #fff; font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 80px;
+  }}
+  .verdict-container {{
+    position: relative; width: 100%; max-width: 1100px;
+    background: linear-gradient(135deg, {primary}11, {secondary}11);
+    border: 4px solid {primary}; border-radius: 32px; padding: 70px 60px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.4);
+  }}
+  .verdict-stamp {{
+    position: absolute; top: -28px; right: 60px;
+    background: {secondary}; color: #050811; font-weight: 900; font-size: 36px;
+    padding: 16px 40px; border-radius: 12px; transform: rotate(4deg);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+  }}
+  .verdict-headline {{
+    font-size: 82px; font-weight: 900; line-height: 1.05; margin-bottom: 30px;
+    text-shadow: 0 6px 20px rgba(0,0,0,0.5);
+  }}
+  .verdict-evidence {{
+    font-size: 38px; font-weight: 600; line-height: 1.4; color: #cbd5e1;
+    margin-bottom: 40px; padding-left: 24px; border-left: 4px solid {primary};
+  }}
+  .verdict-actions {{
+    display: flex; gap: 30px; margin-top: 20px;
+  }}
+  .action-pill {{
+    background: {primary}; color: #050811; font-weight: 800; font-size: 28px;
+    padding: 16px 36px; border-radius: 999px; flex: 1; text-align: center;
+  }}
+  .brand-stamp {{
+    position: absolute; {safe_margin}
+    font-size: 24px; font-weight: 800; letter-spacing: 0.12em; color: rgba(255,255,255,0.75);
+  }}
+</style></head>
+<body>
+  <div class="verdict-container">
+    <div class="verdict-stamp">VERDICT</div>
+    <div class="verdict-headline">{esc(headline)}</div>
+    <div class="verdict-evidence">{esc(subtext)}</div>
+    <div class="verdict-actions">
+      <div class="action-pill">IMPLEMENT</div>
+      <div class="action-pill">DEPLOY</div>
+      <div class="action-pill">RESULTS</div>
+    </div>
+  </div>
+  <div class="brand-stamp">ZEROREPEATS</div>
+</body></html>"""
+    
+    elif archetype == "code_diff_reveal":
+        return f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1280px; height: 720px; overflow: hidden;
+    background: #0a0f1a; color: #fff;
+    font-family: "Liberation Mono", "DejaVu Sans Mono", monospace;
+    display: flex; flex-direction: column; padding: 60px 80px;
+  }}
+  .header {{
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 40px;
+  }}
+  .diff-badge {{
+    background: {primary}; color: #050811; font-weight: 900; font-size: 28px;
+    padding: 10px 24px; border-radius: 10px; letter-spacing: 0.1em;
+  }}
+  .filename {{
+    font-size: 32px; color: #94a3b8; font-weight: 600;
+  }}
+  .diff-container {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 40px; flex: 1;
+  }}
+  .diff-side {{
+    background: #111927; border-radius: 20px; padding: 40px;
+    border: 2px solid {primary};
+  }}
+  .diff-side.right {{ border-color: {secondary}; }}
+  .diff-title {{
+    font-size: 36px; font-weight: 800; margin-bottom: 30px; color: {primary};
+  }}
+  .diff-side.right .diff-title {{ color: {secondary}; }}
+  .code-block {{
+    background: #0b1120; border-radius: 12px; padding: 30px;
+    font-size: 26px; line-height: 1.5; color: #e2e8f0;
+    overflow: hidden;
+  }}
+  .code-line {{ margin-bottom: 8px; }}
+  .code-line.del {{ color: #f87171; }}
+  .code-line.add {{ color: #4ade80; }}
+  .main-title {{
+    font-size: 64px; font-weight: 900; margin-top: 30px; text-align: center;
+    text-shadow: 0 4px 16px rgba(0,0,0,0.6);
+  }}
+  .brand-stamp {{
+    position: absolute; {safe_margin}
+    font-size: 24px; font-weight: 800; letter-spacing: 0.12em; color: rgba(255,255,255,0.75);
+    font-family: "Liberation Sans", sans-serif;
+  }}
+</style></head>
+<body>
+  <div class="header">
+    <div class="diff-badge">CODE DIFF</div>
+    <div class="filename">{esc(visual_cue or "config.yaml")}</div>
+  </div>
+  <div class="diff-container">
+    <div class="diff-side">
+      <div class="diff-title">BEFORE</div>
+      <div class="code-block">
+        <div class="code-line del"># Legacy configuration</div>
+        <div class="code-line del">timeout: 3000</div>
+        <div class="code-line del">retries: 1</div>
+        <div class="code-line del">cache: false</div>
+      </div>
+    </div>
+    <div class="diff-side right">
+      <div class="diff-title">AFTER</div>
+      <div class="code-block">
+        <div class="code-line add"># Optimized setup</div>
+        <div class="code-line add">timeout: 15000</div>
+        <div class="code-line add">retries: 3</div>
+        <div class="code-line add">cache: true</div>
+      </div>
+    </div>
+  </div>
+  <div class="main-title">{esc(headline)}</div>
+  <div class="brand-stamp">ZEROREPEATS</div>
+</body></html>"""
+    
+    else:  # warning_banner
+        return f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1280px; height: 720px; overflow: hidden;
+    background: linear-gradient(135deg, #1a0f0f 0%, {bg} 100%);
+    color: #fff; font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 80px;
+  }}
+  .warning-icon {{
+    width: 140px; height: 140px; border-radius: 50%;
+    background: {primary}; color: #050811; font-size: 72px;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 900; margin-bottom: 40px; box-shadow: 0 0 40px {primary}88;
+  }}
+  .warning-headline {{
+    font-size: 88px; font-weight: 900; line-height: 1.05; text-align: center;
+    max-width: 1100px; margin-bottom: 30px; text-shadow: 0 6px 24px rgba(0,0,0,0.7);
+  }}
+  .warning-subtitle {{
+    font-size: 42px; font-weight: 700; color: {secondary}; text-align: center;
+    max-width: 1000px; margin-bottom: 50px; letter-spacing: 0.05em;
+  }}
+  .warning-list {{
+    background: rgba(15,23,42,0.7); border: 3px solid {primary};
+    border-radius: 24px; padding: 50px; width: 100%; max-width: 1000px;
+  }}
+  .warning-item {{
+    font-size: 36px; font-weight: 600; line-height: 1.4; margin-bottom: 24px;
+    padding-left: 40px; position: relative;
+  }}
+  .warning-item::before {{
+    content: "⚠"; position: absolute; left: 0; color: {secondary};
+    font-size: 32px;
+  }}
+  .brand-stamp {{
+    position: absolute; {safe_margin}
+    font-size: 24px; font-weight: 800; letter-spacing: 0.12em; color: rgba(255,255,255,0.75);
+  }}
+</style></head>
+<body>
+  <div class="warning-icon">!</div>
+  <div class="warning-headline">{esc(headline)}</div>
+  <div class="warning-subtitle">{esc(kicker)}</div>
+  <div class="warning-list">
+    <div class="warning-item">{esc(subtext or "Critical performance impact detected")}</div>
+    <div class="warning-item">Security configuration requires immediate review</div>
+    <div class="warning-item">Deployment automation needs validation</div>
+  </div>
+  <div class="brand-stamp">ZEROREPEATS</div>
+</body></html>"""
+
+
 def encode_segment(png_path: Path, wav_path: Path, dur_s: float, out_mp4: Path) -> None:
     subprocess.run(
         [
@@ -430,6 +760,16 @@ def notify_worker(job_id: str, status: str, error_message: str | None = None) ->
             timeout=20,
         )
         print(f"[longform-render] Callback ({status}) -> HTTP {res.status_code}")
+        
+        # Create sentinel file when failure notification succeeds (HTTP 2xx)
+        if status == "failed" and 200 <= res.status_code < 300:
+            sentinel_path = DIST_DIR / ".failure_notified"
+            try:
+                DIST_DIR.mkdir(parents=True, exist_ok=True)
+                sentinel_path.write_text(f"Job {job_id} failure notified at {res.status_code}")
+                print(f"[longform-render] Created sentinel file at {sentinel_path}")
+            except Exception as exc:
+                print(f"[longform-render] Warning: Could not create sentinel file: {exc}")
     except Exception as exc:
         print(f"[longform-render] Callback warning: {exc}")
 
@@ -530,8 +870,30 @@ def render_main() -> int:
     accent = str(vdir.get("accent_hex") or "#38bdf8").strip()
     if not re.match(r"^#[0-9a-fA-F]{6}$", accent):
         accent = "#38bdf8"
-    voice = str(vdir.get("edge_voice") or "en-US-AndrewMultilingualNeural").strip()
-    rate = str(vdir.get("tts_rate") or "+3%").strip()
+    
+    # Read render_profile with safe defaults for older jobs
+    render_profile = script.get("render_profile") or {}
+    voice = str(render_profile.get("voice") or render_profile.get("edge_voice") or vdir.get("edge_voice") or "en-US-AndrewNeural").strip()
+    ambient_gain_db = float(render_profile.get("ambient_gain_db") or -18.0)
+    rate = str(render_profile.get("rate") or vdir.get("tts_rate") or "+3%").strip()
+    elevenlabs_stability = float(render_profile.get("elevenlabs_stability") or 0.42)
+    elevenlabs_style = float(render_profile.get("elevenlabs_style") or 0.25)
+    elevenlabs_voice_id = str(render_profile.get("elevenlabs_voice_id") or "").strip() or None
+    # Read packaging_variants for thumbnail A/B/C (fall back to single thumbnail for older jobs)
+    packaging_variants = script.get("packaging_variants") or []
+    if not packaging_variants and script.get("thumbnail"):
+        # For older jobs with single thumbnail dict, wrap it in a list
+        packaging_variants = [script["thumbnail"]]
+    
+    # Define thumbnail palette map
+    thumbnail_palettes = {
+        "vivid_blue_orange": {"primary": "#3b82f6", "secondary": "#f97316", "bg": "#0f172a"},
+        "deep_teal_yellow": {"primary": "#0d9488", "secondary": "#eab308", "bg": "#0c4a6e"},
+        "electric_purple_green": {"primary": "#8b5cf6", "secondary": "#10b981", "bg": "#1e1b4b"},
+        "fire_red_cyan": {"primary": "#ef4444", "secondary": "#06b6d4", "bg": "#450a0a"},
+        "slate_gold": {"primary": "#64748b", "secondary": "#fbbf24", "bg": "#1e293b"},
+    }
+    
     min_dur_sec = float(vdir.get("min_duration_sec") or 490)
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
@@ -567,7 +929,10 @@ def render_main() -> int:
                 continue
             mp3_p = WORK_DIR / f"ch_{ch_num:02d}_b_{b_idx:02d}.mp3"
             wav_p = WORK_DIR / f"ch_{ch_num:02d}_b_{b_idx:02d}.wav"
-            speech_dur, full_dur = synthesize_beat_audio(text, voice, rate, mp3_p, wav_p, lead_s=0.14, tail_s=0.30)
+            speech_dur, full_dur = synthesize_beat_audio(text, voice, rate, mp3_p, wav_p, 
+                                                        lead_s=0.14, tail_s=0.30,
+                                                        apply_loudnorm=True,
+                                                        ambient_gain_db=0.0)
             items.append({
                 "kind": "beat",
                 "ch_num": ch_num,
@@ -611,10 +976,8 @@ def render_main() -> int:
             total_dur = sum(x["dur"] for x in items)
         print(f"[longform-render] Padded duration: {total_dur:.1f}s ({total_dur / 60:.2f} min)")
 
-    # Render PNG slides + thumbnail via Playwright (launched once)
-    thumb_png = WORK_DIR / "thumbnail.png"
-    thumb_jpg = DIST_DIR / "thumbnail.jpg"
-    print("[longform-render] Rendering 1920x1080 slides & 1280x720 thumbnail...")
+    # Render PNG slides + thumbnail variants via Playwright (launched once)
+    print("[longform-render] Rendering 1920x1080 slides & 1280x720 thumbnail variants...")
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
@@ -633,30 +996,93 @@ def render_main() -> int:
             page.screenshot(path=str(png_p), type="png")
             x["png"] = png_p
 
+        # Render thumbnail variants (up to 3)
         t_page = browser.new_page(viewport={"width": 1280, "height": 720})
-        t_bg = fetch_pixabay_data_uri("dark futuristic server code", pixabay_cache)
-        t_page.set_content(render_thumbnail_html(script.get("thumbnail") or {}, accent, bg_uri=t_bg), wait_until="load")
-        t_page.screenshot(path=str(thumb_png), type="png")
+        archetypes = ["split_compare", "big_metric_shock", "verdict_stamp", "code_diff_reveal", "warning_banner"]
+        palette_names = list(thumbnail_palettes.keys())
+        
+        for i, variant in enumerate(packaging_variants[:3]):
+            # Determine archetype for this variant
+            archetype = variant.get("thumb_archetype") or ""
+            if archetype not in archetypes:
+                archetype = archetypes[i % len(archetypes)]
+            
+            # Determine palette for this variant
+            palette_name = variant.get("thumb_palette") or ""
+            if palette_name not in thumbnail_palettes:
+                palette_name = palette_names[i % len(palette_names)]
+            palette = thumbnail_palettes[palette_name]
+            
+            # Render the thumbnail variant
+            html_doc = render_thumbnail_variant_html(variant, palette, archetype)
+            t_page.set_content(html_doc, wait_until="load")
+            thumb_png = WORK_DIR / f"thumb_{chr(97 + i)}.png"  # thumb_a.png, thumb_b.png, thumb_c.png
+            t_page.screenshot(path=str(thumb_png), type="png")
+            
+            # Convert to JPEG with quality step-down
+            thumb_jpg = DIST_DIR / f"thumb_{chr(97 + i)}.jpg"
+            max_thumb_bytes = 950 * 1024
+            thumb_ok = False
+            for quality in (3, 5, 8, 11, 15, 20, 28):
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(thumb_png), "-q:v", str(quality), str(thumb_jpg)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                data = thumb_jpg.read_bytes()
+                dims = jpeg_dimensions(data)
+                if dims == (1280, 720) and len(data) < max_thumb_bytes:
+                    thumb_ok = True
+                    break
+            
+            if not thumb_ok:
+                raise RuntimeError(
+                    f"Thumbnail variant {i+1} validation failed: expected 1280x720 JPEG < {max_thumb_bytes} bytes, "
+                    f"got dims={dims}, size={len(data)} bytes"
+                )
+            
+            print(f"[longform-render] Generated thumbnail variant {chr(97 + i)}: {thumb_jpg.stat().st_size // 1024} KB")
+        
         browser.close()
 
-    # YouTube (<2 MB) and Bluesky (<1 MB) both need a 1280x720 JPEG; lower quality until <950 KB.
-    max_thumb_bytes = 950 * 1024
-    thumb_ok = False
-    for quality in (3, 5, 8, 11, 15, 20, 28):
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(thumb_png), "-q:v", str(quality), str(thumb_jpg)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        data = thumb_jpg.read_bytes()
-        dims = jpeg_dimensions(data)
-        if dims == (1280, 720) and len(data) < max_thumb_bytes:
-            thumb_ok = True
-            break
-    if not thumb_ok:
-        raise RuntimeError(
-            f"Thumbnail validation failed: expected 1280x720 JPEG < {max_thumb_bytes} bytes, "
-            f"got dims={dims}, size={len(data)} bytes"
-        )
+    # Ensure at least thumb_a.jpg exists and copy it to thumbnail.jpg for backward compatibility
+    thumb_a = DIST_DIR / "thumb_a.jpg"
+    thumb_b = DIST_DIR / "thumb_b.jpg"
+    thumb_c = DIST_DIR / "thumb_c.jpg"
+    thumb_main = DIST_DIR / "thumbnail.jpg"
+    
+    if thumb_a.exists():
+        shutil.copy2(thumb_a, thumb_main)
+        print(f"[longform-render] Copied thumb_a.jpg to thumbnail.jpg ({thumb_main.stat().st_size // 1024} KB)")
+    else:
+        # Fallback: render a default thumbnail if no variants were provided
+        print("[longform-render] No thumbnail variants found, creating default thumbnail...")
+        t_bg = fetch_pixabay_data_uri("dark futuristic server code", pixabay_cache)
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            t_page = browser.new_page(viewport={"width": 1280, "height": 720})
+            t_page.set_content(render_thumbnail_html(script.get("thumbnail") or {}, accent, bg_uri=t_bg), wait_until="load")
+            t_page.screenshot(path=str(WORK_DIR / "thumb_fallback.png"), type="png")
+            browser.close()
+        
+        # Convert to JPEG
+        max_thumb_bytes = 950 * 1024
+        thumb_ok = False
+        for quality in (3, 5, 8, 11, 15, 20, 28):
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(WORK_DIR / "thumb_fallback.png"), "-q:v", str(quality), str(thumb_main)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            data = thumb_main.read_bytes()
+            dims = jpeg_dimensions(data)
+            if dims == (1280, 720) and len(data) < max_thumb_bytes:
+                thumb_ok = True
+                break
+        
+        if not thumb_ok:
+            raise RuntimeError(
+                f"Fallback thumbnail validation failed: expected 1280x720 JPEG < {max_thumb_bytes} bytes, "
+                f"got dims={dims}, size={len(data)} bytes"
+            )
 
     # Encode uniform H.264/AAC segments + compute exact chapters.json & captions.srt
     seg_paths: list[Path] = []
