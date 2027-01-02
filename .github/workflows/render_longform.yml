@@ -1,0 +1,85 @@
+name: ZeroRepeats Render Long-Form (16:9)
+
+on:
+  repository_dispatch:
+    types: [render_longform_job]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "D1 Job ID to fetch and render"
+        required: true
+
+jobs:
+  render_longform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout render engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation
+
+      - name: Install Python dependencies & Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Render 1920x1080 Long-Form Video & Thumbnail
+        env:
+          JOB_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          JOB_ID_INPUT: ${{ github.event.inputs.job_id }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+        run: python render/render_longform.py
+
+      - name: Upload long-form MP4, thumbnail, chapters & captions
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-longform-${{ github.run_id }}
+          path: |
+            dist/longform.mp4
+            dist/thumbnail.jpg
+            dist/chapters.json
+            dist/captions.srt
+            dist/render_meta.json
+          retention-days: 14
+
+      - name: Trigger long-form auto-publish via Worker
+        if: success()
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -c '
+          import json, os, requests
+          meta = json.load(open("dist/render_meta.json"))
+          res = requests.post(
+              os.environ["WORKER_URL"].rstrip("/") + "/webhooks/render-complete",
+              headers={"Authorization": "Bearer " + os.environ["INTERNAL_API_SECRET"].strip(), "Content-Type": "application/json"},
+              json={
+                  "job_id": meta["job_id"],
+                  "status": "rendered",
+                  "run_id": str(os.environ["RUN_ID"]),
+                  "publish_event_type": "publish_longform_job",
+                  "artifact_name": "rendered-longform-" + str(os.environ["RUN_ID"]),
+                  "artifact_url": os.environ["RUN_URL"],
+                  "auto_publish": True,
+              },
+              timeout=25,
+          )
+          print("Callback HTTP", res.status_code, res.text)
+          res.raise_for_status()
+          '
